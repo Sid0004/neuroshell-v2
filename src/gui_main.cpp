@@ -1,0 +1,889 @@
+/**
+ * NeuroShell v4.0 - Win32 Tabbed AI Terminal
+ * Adds black theme, multiple tabs (+), and history option.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commctrl.h>
+#include <richedit.h>
+#include <dwmapi.h>
+#include <string>
+#include <vector>
+#include <thread>
+#include <mutex>
+#include <algorithm>
+#include <sstream>
+#include <cctype>
+
+#include "AIClient.h"
+#include "ShellExecutor.h"
+#include "ConfigManager.h"
+
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "dwmapi.lib")
+
+#define IDC_TERM_BASE      2000
+#define IDC_STAT           102
+#define IDC_TABS           103
+#define IDC_BTN_ADD_TAB    104
+#define IDC_BTN_HISTORY    105
+#define IDC_HISTORY_PANEL  106
+#define IDC_HISTORY_LIST   107
+
+#define WM_TERM_LOG        (WM_USER + 1)
+#define WM_TERM_PROMPT     (WM_USER + 2)
+#define WM_TERM_STATUS     (WM_USER + 3)
+
+// Pure black terminal theme.
+#define CLR_BG        RGB(0, 0, 0)
+#define CLR_PROMPT    RGB(80, 220, 130)
+#define CLR_INPUT     RGB(255, 215, 90)
+#define CLR_OUTPUT    RGB(220, 220, 220)
+#define CLR_AI        RGB(0, 200, 255)
+#define CLR_WARN      RGB(255, 90, 90)
+#define CLR_GRAY      RGB(95, 95, 95)
+#define CLR_GREEN     RGB(90, 225, 110)
+#define CLR_INFO      RGB(170, 170, 200)
+
+struct TerminalTab {
+    int id = 0;
+    std::wstring title;
+    HWND hTerm = NULL;
+    WNDPROC origProc = NULL;
+    bool busy = false;
+    bool awaitConfirm = false;
+    std::string confirmCmd;
+    std::vector<std::wstring> history;
+    int histIdx = -1;
+    LONG promptStart = 0;
+};
+
+struct LogMsg {
+    int tabId;
+    std::wstring text;
+    COLORREF color;
+};
+
+struct StatusMsg {
+    int tabId;
+    std::wstring text;
+};
+
+struct HistoryEntry {
+    SYSTEMTIME when = {};
+    int tabId = 0;
+    std::wstring tabTitle;
+    std::wstring command;
+    std::wstring mode;
+};
+
+HWND g_hWnd = NULL;
+HWND g_hStatus = NULL;
+HWND g_hTabs = NULL;
+HWND g_hAddTab = NULL;
+HWND g_hHistory = NULL;
+HWND g_hHistoryPanel = NULL;
+HWND g_hHistoryList = NULL;
+HFONT g_hFont = NULL;
+
+std::vector<TerminalTab> g_tabs;
+int g_activeTabIndex = -1;
+int g_nextTabId = 1;
+bool g_historyVisible = true;
+std::mutex g_stateMtx;
+std::vector<HistoryEntry> g_historyEntries;
+
+// ---------------- String helpers ----------------
+std::wstring ToW(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring out(n - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &out[0], n);
+    return out;
+}
+
+std::string ToA(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string out(n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &out[0], n, nullptr, nullptr);
+    return out;
+}
+
+std::string Trim(std::string s) {
+    size_t first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return "";
+    size_t last = s.find_last_not_of(" \t\r\n");
+    return s.substr(first, last - first + 1);
+}
+
+std::string LowerCopy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+std::wstring FormatTimestamp(const SYSTEMTIME& st) {
+    wchar_t buf[64];
+    swprintf_s(buf, L"%04d-%02d-%02d %02d:%02d:%02d",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return buf;
+}
+
+void RefreshHistoryList() {
+    if (!g_hHistoryList) return;
+    ListView_DeleteAllItems(g_hHistoryList);
+
+    int row = 0;
+    for (auto it = g_historyEntries.rbegin(); it != g_historyEntries.rend(); ++it, ++row) {
+        LVITEMW item = {};
+        item.mask = LVIF_TEXT;
+        item.iItem = row;
+
+        std::wstring ts = FormatTimestamp(it->when);
+        item.pszText = const_cast<LPWSTR>(ts.c_str());
+        ListView_InsertItem(g_hHistoryList, &item);
+
+        ListView_SetItemText(g_hHistoryList, row, 1, const_cast<LPWSTR>(it->tabTitle.c_str()));
+        ListView_SetItemText(g_hHistoryList, row, 2, const_cast<LPWSTR>(it->mode.c_str()));
+        ListView_SetItemText(g_hHistoryList, row, 3, const_cast<LPWSTR>(it->command.c_str()));
+    }
+}
+
+void AddHistoryEntry(int tabId, const std::wstring& tabTitle, const std::wstring& command, const std::wstring& mode) {
+    HistoryEntry e;
+    GetLocalTime(&e.when);
+    e.tabId = tabId;
+    e.tabTitle = tabTitle;
+    e.command = command;
+    e.mode = mode;
+    g_historyEntries.push_back(e);
+    if (g_historyEntries.size() > 1000) {
+        g_historyEntries.erase(g_historyEntries.begin());
+    }
+    RefreshHistoryList();
+}
+
+// ---------------- Tab helpers ----------------
+int FindTabIndexById(int id) {
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        if (g_tabs[i].id == id) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+int FindTabIndexByHwnd(HWND hTerm) {
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        if (g_tabs[i].hTerm == hTerm) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+TerminalTab* ActiveTab() {
+    if (g_activeTabIndex < 0 || g_activeTabIndex >= static_cast<int>(g_tabs.size())) return nullptr;
+    return &g_tabs[g_activeTabIndex];
+}
+
+void UpdateStatusForActive(const std::wstring& fallback = L"  Ready") {
+    TerminalTab* tab = ActiveTab();
+    if (!tab) {
+        SetWindowTextW(g_hStatus, L"  Ready");
+        return;
+    }
+    if (tab->awaitConfirm) {
+        SetWindowTextW(g_hStatus, L"  Awaiting confirmation (Y/n)");
+    } else if (tab->busy) {
+        SetWindowTextW(g_hStatus, L"  Running...");
+    } else {
+        SetWindowTextW(g_hStatus, fallback.c_str());
+    }
+}
+
+void ShowOnlyActiveTerm() {
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        const bool active = (static_cast<int>(i) == g_activeTabIndex);
+        ShowWindow(g_tabs[i].hTerm, active ? SW_SHOW : SW_HIDE);
+        EnableWindow(g_tabs[i].hTerm, active ? TRUE : FALSE);
+        if (active) {
+            BringWindowToTop(g_tabs[i].hTerm);
+        }
+    }
+    TerminalTab* tab = ActiveTab();
+    if (tab) SetFocus(tab->hTerm);
+}
+
+// ---------------- Terminal rendering ----------------
+void TermAppend(int tabIndex, const std::wstring& text, COLORREF clr) {
+    if (tabIndex < 0 || tabIndex >= static_cast<int>(g_tabs.size())) return;
+    HWND hTerm = g_tabs[tabIndex].hTerm;
+
+    GETTEXTLENGTHEX gtl = { GTL_DEFAULT, 1200 };
+    LRESULT len = SendMessage(hTerm, EM_GETTEXTLENGTHEX, (WPARAM)&gtl, 0);
+    SendMessage(hTerm, EM_SETSEL, len, len);
+
+    CHARFORMAT2W cf = {};
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_COLOR | CFM_SIZE | CFM_FACE;
+    cf.dwEffects = 0;
+    cf.crTextColor = clr;
+    cf.yHeight = 185;
+    wcsncpy_s(cf.szFaceName, LF_FACESIZE, L"Consolas", _TRUNCATE);
+
+    SendMessage(hTerm, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+    SendMessage(hTerm, EM_REPLACESEL, FALSE, (LPARAM)text.c_str());
+    SendMessage(hTerm, WM_VSCROLL, SB_BOTTOM, 0);
+}
+
+void TermLine(int tabIndex, const std::wstring& text, COLORREF clr = CLR_OUTPUT) {
+    TermAppend(tabIndex, text + L"\r\n", clr);
+}
+
+void PrintPrompt(int tabIndex) {
+    if (tabIndex < 0 || tabIndex >= static_cast<int>(g_tabs.size())) return;
+    TermAppend(tabIndex, L"\r\n>> ", CLR_PROMPT);
+
+    HWND hTerm = g_tabs[tabIndex].hTerm;
+    GETTEXTLENGTHEX gtl = { GTL_DEFAULT, 1200 };
+    g_tabs[tabIndex].promptStart = (LONG)SendMessage(hTerm, EM_GETTEXTLENGTHEX, (WPARAM)&gtl, 0);
+    SendMessage(hTerm, EM_SETSEL, g_tabs[tabIndex].promptStart, g_tabs[tabIndex].promptStart);
+
+    CHARFORMAT2W cf = {};
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_COLOR | CFM_SIZE | CFM_FACE;
+    cf.crTextColor = CLR_INPUT;
+    cf.yHeight = 185;
+    wcsncpy_s(cf.szFaceName, LF_FACESIZE, L"Consolas", _TRUNCATE);
+    SendMessage(hTerm, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+    SendMessage(hTerm, WM_VSCROLL, SB_BOTTOM, 0);
+}
+
+void PrintBanner(int tabIndex) {
+    TermLine(tabIndex, L"  NeuroShell v4.0  --  AI-Powered Terminal", CLR_AI);
+    TermLine(tabIndex, L"  -------------------------------------------------", CLR_GRAY);
+    TermLine(tabIndex, L"  Type any shell command and press Enter.", CLR_INFO);
+    TermLine(tabIndex, L"  Or type plain English and AI will translate it.", CLR_INFO);
+    TermLine(tabIndex, L"  /key [KEY]  /clear  /history  /help  /exit", CLR_GRAY);
+    TermLine(tabIndex, L"  -------------------------------------------------", CLR_GRAY);
+
+    ConfigManager::loadConfig();
+    std::string key = ConfigManager::getApiKey();
+    if (key.empty()) {
+        TermLine(tabIndex, L"  [!] No API key set. Use /key YOUR_GEMINI_KEY", CLR_WARN);
+    } else {
+        AIClient::setApiKey(key);
+        TermLine(tabIndex, L"  [OK] API key loaded.", CLR_GREEN);
+    }
+}
+
+std::wstring GetCurrentInput(int tabIndex) {
+    if (tabIndex < 0 || tabIndex >= static_cast<int>(g_tabs.size())) return L"";
+    HWND hTerm = g_tabs[tabIndex].hTerm;
+
+    GETTEXTLENGTHEX gtl = { GTL_DEFAULT, 1200 };
+    LRESULT total = SendMessage(hTerm, EM_GETTEXTLENGTHEX, (WPARAM)&gtl, 0);
+    if (total <= g_tabs[tabIndex].promptStart) return L"";
+
+    std::wstring buf((size_t)(total - g_tabs[tabIndex].promptStart) + 1, L'\0');
+    TEXTRANGEW tr;
+    tr.chrg.cpMin = g_tabs[tabIndex].promptStart;
+    tr.chrg.cpMax = (LONG)total;
+    tr.lpstrText = &buf[0];
+    SendMessage(hTerm, EM_GETTEXTRANGE, 0, (LPARAM)&tr);
+    buf.resize(wcslen(buf.c_str()));
+    while (!buf.empty() && (buf.back() == L'\r' || buf.back() == L'\n')) buf.pop_back();
+    return buf;
+}
+
+// ---------------- Intent detection ----------------
+static const char* g_knownCmds[] = {
+    "dir","cd","echo","mkdir","md","rmdir","rd","del","copy","move",
+    "ren","rename","type","set","cls","exit","ping","ipconfig","netstat",
+    "tasklist","taskkill","start","where","whoami","systeminfo","tree",
+    "findstr","find","sort","more","cat","ls","pwd","touch","grep","curl",
+    "powershell","python","node","npm","git","code","notepad","calc",
+    "explorer","wmic","sc","net","nslookup","tracert","wsl","cmake","make",
+    "cargo","go","java","javac","pip","conda","chkdsk","sfc","attrib",
+    "icacls","diskpart","/key","/clear","/history","/help","/exit","ask"
+};
+
+bool IsNaturalLanguage(const std::string& cmd) {
+    const bool hasSpaces = (cmd.find(' ') != std::string::npos);
+    const bool hasPathChars = (cmd.find(':') != std::string::npos || cmd.find('\\') != std::string::npos);
+    if (!hasSpaces || hasPathChars) return false;
+
+    std::istringstream iss(cmd);
+    std::string first;
+    iss >> first;
+    first = LowerCopy(first);
+
+    bool isKnown = false;
+    for (const auto& k : g_knownCmds) {
+        if (first == k) {
+            isKnown = true;
+            break;
+        }
+    }
+    if (!isKnown) return true;
+
+    if (first == "make") {
+        std::vector<std::string> tokens;
+        iss.clear();
+        iss.str(cmd);
+        std::string token;
+        while (iss >> token) tokens.push_back(LowerCopy(token));
+
+        if (tokens.size() >= 2) {
+            const std::string& second = tokens[1];
+            if (second == "a" || second == "an" || second == "the" || second == "new" ||
+                second == "folder" || second == "directory" || second == "file" ||
+                second == "named" || second == "called") {
+                return true;
+            }
+        }
+        for (const auto& t : tokens) {
+            if (t == "folder" || t == "directory" || t == "file") return true;
+        }
+    }
+
+    return false;
+}
+
+// ---------------- UI messaging ----------------
+void PostLog(int tabId, const std::wstring& text, COLORREF color = CLR_OUTPUT) {
+    LogMsg* msg = new LogMsg{ tabId, text + L"\r\n", color };
+    PostMessage(g_hWnd, WM_TERM_LOG, (WPARAM)msg, 0);
+}
+
+void PostPrompt(int tabId) {
+    PostMessage(g_hWnd, WM_TERM_PROMPT, (WPARAM)tabId, 0);
+}
+
+void PostStatus(int tabId, const std::wstring& text) {
+    StatusMsg* msg = new StatusMsg{ tabId, text };
+    PostMessage(g_hWnd, WM_TERM_STATUS, (WPARAM)msg, 0);
+}
+
+// ---------------- Actions ----------------
+void ExecuteConfirmedShellCommand(int tabId, const std::string& cmd);
+
+void RouteToAI(int tabId, const std::string& query) {
+    int tabIndex = FindTabIndexById(tabId);
+    if (tabIndex < 0) return;
+
+    {
+        std::lock_guard<std::mutex> lock(g_stateMtx);
+        g_tabs[tabIndex].busy = true;
+    }
+    PostStatus(tabId, L"  AI thinking...");
+
+    std::thread([tabId, query]() {
+        PostLog(tabId, L"  [AI] Thinking...", CLR_AI);
+        AIResponse resp = AIClient::translateCommand(query);
+
+        int idx = FindTabIndexById(tabId);
+        if (idx < 0) return;
+
+        if (resp.command.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(g_stateMtx);
+                g_tabs[idx].busy = false;
+            }
+            PostLog(tabId, ToW("  [Error] " + resp.explanation), CLR_WARN);
+            PostStatus(tabId, L"  Ready");
+            PostPrompt(tabId);
+            return;
+        }
+
+        PostLog(tabId, L"  ------------------------------------------", CLR_GRAY);
+        PostLog(tabId, ToW("  Command:     " + resp.command), CLR_AI);
+        PostLog(tabId, ToW("  Explanation: " + resp.explanation), CLR_INFO);
+        if (resp.isDangerous) PostLog(tabId, L"  [!] WARNING: Potentially destructive!", CLR_WARN);
+        PostLog(tabId, L"  ------------------------------------------", CLR_GRAY);
+        PostLog(tabId, L"  Execute? (Y/n)", CLR_INPUT);
+
+        {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            g_tabs[idx].confirmCmd = resp.command;
+            g_tabs[idx].awaitConfirm = true;
+            g_tabs[idx].busy = false;
+        }
+        PostStatus(tabId, L"  Awaiting confirmation (Y/n)");
+        PostPrompt(tabId);
+    }).detach();
+}
+
+void ShowHistoryDialog(int tabIndex) {
+    if (tabIndex < 0 || tabIndex >= static_cast<int>(g_tabs.size())) return;
+
+    const auto& h = g_tabs[tabIndex].history;
+    std::wstring text = L"Command History (most recent first):\r\n\r\n";
+    if (h.empty()) {
+        text += L"(empty)";
+    } else {
+        int limit = min(50, (int)h.size());
+        for (int i = 0; i < limit; ++i) {
+            text += std::to_wstring(i + 1) + L". " + h[i] + L"\r\n";
+        }
+    }
+
+    MessageBoxW(g_hWnd, text.c_str(), g_tabs[tabIndex].title.c_str(), MB_OK | MB_ICONINFORMATION);
+}
+
+void RunCommand(int tabIndex, const std::wstring& wInput) {
+    if (tabIndex < 0 || tabIndex >= static_cast<int>(g_tabs.size())) return;
+
+    TerminalTab& tab = g_tabs[tabIndex];
+    std::string cmd = Trim(ToA(wInput));
+    if (cmd.empty()) {
+        PrintPrompt(tabIndex);
+        return;
+    }
+
+    if (tab.awaitConfirm) {
+        if (cmd == "Y" || cmd == "y") {
+            TermLine(tabIndex, L"  [Running...]", CLR_GREEN);
+            std::string toRun = tab.confirmCmd;
+            tab.awaitConfirm = false;
+            ExecuteConfirmedShellCommand(tab.id, toRun);
+        } else {
+            tab.awaitConfirm = false;
+            tab.busy = false;
+            TermLine(tabIndex, L"  [Cancelled]", CLR_WARN);
+            PostStatus(tab.id, L"  Ready");
+            PrintPrompt(tabIndex);
+        }
+        return;
+    }
+
+    if (tab.history.empty() || tab.history.front() != wInput) {
+        tab.history.insert(tab.history.begin(), wInput);
+        if (tab.history.size() > 300) tab.history.pop_back();
+    }
+    tab.histIdx = -1;
+    AddHistoryEntry(tab.id, tab.title, wInput, L"input");
+
+    if (tab.busy) {
+        TermLine(tabIndex, L"  [Busy...]", CLR_WARN);
+        PrintPrompt(tabIndex);
+        return;
+    }
+
+    if (cmd == "/exit") {
+        PostMessage(g_hWnd, WM_CLOSE, 0, 0);
+        return;
+    }
+    if (cmd == "/clear") {
+        SetWindowTextW(tab.hTerm, L"");
+        PrintBanner(tabIndex);
+        PrintPrompt(tabIndex);
+        return;
+    }
+    if (cmd == "/history") {
+        TermLine(tabIndex, L"  Recent commands:", CLR_AI);
+        if (tab.history.empty()) {
+            TermLine(tabIndex, L"  (empty)", CLR_INFO);
+        } else {
+            int limit = min(15, (int)tab.history.size());
+            for (int i = 0; i < limit; ++i) {
+                TermLine(tabIndex, L"  " + std::to_wstring(i + 1) + L". " + tab.history[i], CLR_INFO);
+            }
+        }
+        PrintPrompt(tabIndex);
+        return;
+    }
+    if (cmd == "/help") {
+        TermLine(tabIndex, L"  /key [KEY]   Set Gemini API key", CLR_AI);
+        TermLine(tabIndex, L"  /clear       Clear current tab", CLR_INFO);
+        TermLine(tabIndex, L"  /history     Show tab command history", CLR_INFO);
+        TermLine(tabIndex, L"  /exit        Quit", CLR_INFO);
+        TermLine(tabIndex, L"  + button     Open new tab", CLR_INFO);
+        TermLine(tabIndex, L"  History btn  Popup full tab history", CLR_INFO);
+        PrintPrompt(tabIndex);
+        return;
+    }
+    if (cmd.rfind("/key ", 0) == 0) {
+        std::string key = Trim(cmd.substr(5));
+        ConfigManager::saveApiKey(key);
+        AIClient::setApiKey(key);
+        TermLine(tabIndex, L"  [OK] API key saved.", CLR_GREEN);
+        PrintPrompt(tabIndex);
+        return;
+    }
+
+    if (cmd.rfind("ask ", 0) == 0) {
+        AddHistoryEntry(tab.id, tab.title, ToW(cmd), L"ai-request");
+        RouteToAI(tab.id, Trim(cmd.substr(4)));
+        return;
+    }
+    if (IsNaturalLanguage(cmd)) {
+        AddHistoryEntry(tab.id, tab.title, ToW(cmd), L"ai-request");
+        RouteToAI(tab.id, cmd);
+        return;
+    }
+
+    // Confirm every executable shell command.
+    tab.confirmCmd = cmd;
+    tab.awaitConfirm = true;
+    PostLog(tab.id, L"  ------------------------------------------", CLR_GRAY);
+    PostLog(tab.id, ToW("  Command:     " + cmd), CLR_AI);
+    PostLog(tab.id, L"  Execute this command? (Y/n)", CLR_INPUT);
+    PostLog(tab.id, L"  ------------------------------------------", CLR_GRAY);
+    PostStatus(tab.id, L"  Awaiting confirmation (Y/n)");
+    PrintPrompt(tabIndex);
+}
+
+void ExecuteConfirmedShellCommand(int tabId, const std::string& cmd) {
+    int idx = FindTabIndexById(tabId);
+    if (idx < 0) return;
+
+    {
+        std::lock_guard<std::mutex> lock(g_stateMtx);
+        g_tabs[idx].busy = true;
+    }
+    PostStatus(tabId, L"  Running...");
+    std::thread([tabId, cmd]() {
+        CommandResult run = ShellExecutor::execute(cmd);
+        int idx = FindTabIndexById(tabId);
+        if (idx >= 0) {
+            {
+                std::lock_guard<std::mutex> lock(g_stateMtx);
+                g_tabs[idx].busy = false;
+            }
+            AddHistoryEntry(g_tabs[idx].id, g_tabs[idx].title, ToW(cmd), L"executed");
+            if (!run.output.empty()) PostLog(tabId, ToW(run.output), CLR_OUTPUT);
+            PostStatus(tabId, L"  Ready");
+            PostPrompt(tabId);
+        }
+    }).detach();
+}
+
+void ActivateTab(int newIndex) {
+    if (newIndex < 0 || newIndex >= static_cast<int>(g_tabs.size())) return;
+    g_activeTabIndex = newIndex;
+    TabCtrl_SetCurSel(g_hTabs, newIndex);
+    ShowOnlyActiveTerm();
+    if (g_tabs[newIndex].promptStart == 0) {
+        PrintPrompt(newIndex);
+    }
+    UpdateStatusForActive();
+}
+
+void CreateTerminalTab(const std::wstring& title, bool activate) {
+    TerminalTab tab;
+    tab.id = g_nextTabId++;
+    tab.title = title;
+
+    tab.hTerm = CreateWindowExW(
+        0, MSFTEDIT_CLASS, L"",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL,
+        0, 0, 100, 100,
+        g_hWnd, (HMENU)(INT_PTR)(IDC_TERM_BASE + tab.id), GetModuleHandle(NULL), NULL
+    );
+
+    SendMessage(tab.hTerm, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    SendMessage(tab.hTerm, EM_SETBKGNDCOLOR, 0, (LPARAM)CLR_BG);
+    SendMessage(tab.hTerm, EM_LIMITTEXT, 0x7FFFFFFE, 0);
+    SendMessage(tab.hTerm, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELONG(10, 10));
+
+    tab.origProc = (WNDPROC)SetWindowLongPtr(tab.hTerm, GWLP_WNDPROC, (LONG_PTR)+[](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+        int tabIndex = FindTabIndexByHwnd(hwnd);
+        if (tabIndex < 0) return DefWindowProcW(hwnd, msg, wParam, lParam);
+        TerminalTab& tab = g_tabs[tabIndex];
+
+        if (msg == WM_KEYDOWN) {
+            if (wParam == VK_RETURN) {
+                GETTEXTLENGTHEX gtl = { GTL_DEFAULT, 1200 };
+                LRESULT total = SendMessage(hwnd, EM_GETTEXTLENGTHEX, (WPARAM)&gtl, 0);
+                SendMessage(hwnd, EM_SETSEL, total, total);
+                std::wstring input = GetCurrentInput(tabIndex);
+                TermAppend(tabIndex, L"\r\n", CLR_OUTPUT);
+                RunCommand(tabIndex, input);
+                return 0;
+            }
+            if (wParam == VK_BACK) {
+                DWORD s, e;
+                SendMessage(hwnd, EM_GETSEL, (WPARAM)&s, (LPARAM)&e);
+                if (s <= (DWORD)tab.promptStart) return 0;
+            }
+            if (wParam == VK_DELETE) {
+                DWORD s, e;
+                SendMessage(hwnd, EM_GETSEL, (WPARAM)&s, (LPARAM)&e);
+                if (s < (DWORD)tab.promptStart) return 0;
+            }
+            if (wParam == VK_UP) {
+                if (!tab.history.empty() && tab.histIdx < (int)tab.history.size() - 1) {
+                    tab.histIdx++;
+                    GETTEXTLENGTHEX gtl = { GTL_DEFAULT, 1200 };
+                    LRESULT total = SendMessage(hwnd, EM_GETTEXTLENGTHEX, (WPARAM)&gtl, 0);
+                    SendMessage(hwnd, EM_SETSEL, tab.promptStart, total);
+                    SendMessage(hwnd, EM_REPLACESEL, FALSE, (LPARAM)tab.history[tab.histIdx].c_str());
+                }
+                return 0;
+            }
+            if (wParam == VK_DOWN) {
+                GETTEXTLENGTHEX gtl = { GTL_DEFAULT, 1200 };
+                LRESULT total = SendMessage(hwnd, EM_GETTEXTLENGTHEX, (WPARAM)&gtl, 0);
+                SendMessage(hwnd, EM_SETSEL, tab.promptStart, total);
+                if (tab.histIdx > 0) {
+                    tab.histIdx--;
+                    SendMessage(hwnd, EM_REPLACESEL, FALSE, (LPARAM)tab.history[tab.histIdx].c_str());
+                } else {
+                    tab.histIdx = -1;
+                    SendMessage(hwnd, EM_REPLACESEL, FALSE, (LPARAM)L"");
+                }
+                return 0;
+            }
+            if (wParam == VK_LEFT || wParam == VK_HOME) {
+                DWORD s, e;
+                SendMessage(hwnd, EM_GETSEL, (WPARAM)&s, (LPARAM)&e);
+                if (s <= (DWORD)tab.promptStart) return 0;
+            }
+        }
+
+        if (msg == WM_CHAR) {
+            if (wParam == VK_RETURN) return 0;
+            DWORD s, e;
+            SendMessage(hwnd, EM_GETSEL, (WPARAM)&s, (LPARAM)&e);
+            if (s < (DWORD)tab.promptStart) {
+                GETTEXTLENGTHEX gtl = { GTL_DEFAULT, 1200 };
+                LRESULT total = SendMessage(hwnd, EM_GETTEXTLENGTHEX, (WPARAM)&gtl, 0);
+                SendMessage(hwnd, EM_SETSEL, total, total);
+            }
+        }
+
+        return CallWindowProcW(tab.origProc, hwnd, msg, wParam, lParam);
+    });
+
+    g_tabs.push_back(tab);
+
+    TCITEMW item = {};
+    item.mask = TCIF_TEXT;
+    item.pszText = const_cast<LPWSTR>(g_tabs.back().title.c_str());
+    TabCtrl_InsertItem(g_hTabs, (int)g_tabs.size() - 1, &item);
+
+    int newIndex = (int)g_tabs.size() - 1;
+    PrintBanner(newIndex);
+    PrintPrompt(newIndex);
+
+    if (activate || g_activeTabIndex < 0) {
+        ActivateTab(newIndex);
+    } else {
+        ShowWindow(g_tabs[newIndex].hTerm, SW_HIDE);
+    }
+}
+
+// ---------------- Window proc ----------------
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        LoadLibraryW(L"Msftedit.dll");
+
+        INITCOMMONCONTROLSEX icex = { sizeof(icex), ICC_BAR_CLASSES | ICC_TAB_CLASSES };
+        InitCommonControlsEx(&icex);
+
+        LOGFONTW lf = {};
+        lf.lfHeight = -16;
+        lf.lfCharSet = ANSI_CHARSET;
+        lf.lfQuality = CLEARTYPE_QUALITY;
+        lf.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
+        wcsncpy_s(lf.lfFaceName, LF_FACESIZE, L"Consolas", _TRUNCATE);
+        g_hFont = CreateFontIndirectW(&lf);
+
+        g_hTabs = CreateWindowExW(
+            0, WC_TABCONTROLW, L"",
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+            0, 0, 100, 30,
+            hwnd, (HMENU)IDC_TABS, GetModuleHandle(NULL), NULL
+        );
+        SendMessage(g_hTabs, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+        g_hAddTab = CreateWindowExW(
+            0, L"BUTTON", L"+ New Tab",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            0, 0, 90, 28,
+            hwnd, (HMENU)IDC_BTN_ADD_TAB, GetModuleHandle(NULL), NULL
+        );
+        SendMessage(g_hAddTab, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+        g_hHistory = CreateWindowExW(
+            0, L"BUTTON", L"History",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            0, 0, 85, 28,
+            hwnd, (HMENU)IDC_BTN_HISTORY, GetModuleHandle(NULL), NULL
+        );
+        SendMessage(g_hHistory, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+        g_hHistoryPanel = CreateWindowExW(
+            0, L"STATIC", L"",
+            WS_CHILD | WS_VISIBLE,
+            0, 0, 300, 300,
+            hwnd, (HMENU)IDC_HISTORY_PANEL, GetModuleHandle(NULL), NULL
+        );
+
+        g_hHistoryList = CreateWindowExW(
+            WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            0, 0, 300, 300,
+            g_hHistoryPanel, (HMENU)IDC_HISTORY_LIST, GetModuleHandle(NULL), NULL
+        );
+        SendMessage(g_hHistoryList, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+        ListView_SetExtendedListViewStyle(g_hHistoryList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+
+        LVCOLUMNW col = {};
+        col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+
+        col.pszText = const_cast<LPWSTR>(L"Date/Time"); col.cx = 150; col.iSubItem = 0;
+        ListView_InsertColumn(g_hHistoryList, 0, &col);
+        col.pszText = const_cast<LPWSTR>(L"Tab"); col.cx = 70; col.iSubItem = 1;
+        ListView_InsertColumn(g_hHistoryList, 1, &col);
+        col.pszText = const_cast<LPWSTR>(L"Mode"); col.cx = 90; col.iSubItem = 2;
+        ListView_InsertColumn(g_hHistoryList, 2, &col);
+        col.pszText = const_cast<LPWSTR>(L"Command"); col.cx = 420; col.iSubItem = 3;
+        ListView_InsertColumn(g_hHistoryList, 3, &col);
+
+        g_hStatus = CreateWindowExW(
+            0, STATUSCLASSNAMEW, L"  Ready",
+            WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
+            0, 0, 0, 0,
+            hwnd, (HMENU)IDC_STAT, GetModuleHandle(NULL), NULL
+        );
+
+        CreateTerminalTab(L"Tab 1", true);
+        SetWindowTextW(g_hHistory, L"Hide History");
+        break;
+    }
+
+    case WM_SIZE: {
+        int W = LOWORD(lParam);
+        int H = HIWORD(lParam);
+
+        SendMessage(g_hStatus, WM_SIZE, 0, 0);
+        RECT statusRect = {};
+        GetWindowRect(g_hStatus, &statusRect);
+        int statusH = statusRect.bottom - statusRect.top;
+
+        const int topH = 36;
+        const int historyW = 88;
+        const int addW = 96;
+        const int gap = 8;
+        const int sidePanelW = g_historyVisible ? 420 : 0;
+
+        int tabsW = max(220, W - historyW - addW - (gap * 3));
+        SetWindowPos(g_hTabs, NULL, gap, 4, tabsW, topH - 6, SWP_NOZORDER);
+        SetWindowPos(g_hAddTab, NULL, gap + tabsW + gap, 4, addW, topH - 8, SWP_NOZORDER);
+        SetWindowPos(g_hHistory, NULL, gap + tabsW + gap + addW + gap, 4, historyW, topH - 8, SWP_NOZORDER);
+
+        if (g_historyVisible) {
+            ShowWindow(g_hHistoryPanel, SW_SHOW);
+            SetWindowPos(g_hHistoryPanel, NULL, W - sidePanelW, topH, sidePanelW, H - topH - statusH, SWP_NOZORDER);
+            SetWindowPos(g_hHistoryList, NULL, 0, 0, sidePanelW, H - topH - statusH, SWP_NOZORDER);
+        } else {
+            ShowWindow(g_hHistoryPanel, SW_HIDE);
+        }
+
+        int termWidth = W - sidePanelW;
+        if (termWidth < 200) termWidth = 200;
+
+        for (auto& tab : g_tabs) {
+            SetWindowPos(tab.hTerm, NULL, 0, topH, termWidth, H - topH - statusH, SWP_NOZORDER);
+        }
+        break;
+    }
+
+    case WM_COMMAND: {
+        if (LOWORD(wParam) == IDC_BTN_ADD_TAB) {
+            int n = (int)g_tabs.size() + 1;
+            CreateTerminalTab(L"Tab " + std::to_wstring(n), true);
+            return 0;
+        }
+        if (LOWORD(wParam) == IDC_BTN_HISTORY) {
+            g_historyVisible = !g_historyVisible;
+            SetWindowTextW(g_hHistory, g_historyVisible ? L"Hide History" : L"History");
+            RECT r = {};
+            GetClientRect(hwnd, &r);
+            SendMessage(hwnd, WM_SIZE, 0, MAKELPARAM(r.right - r.left, r.bottom - r.top));
+            return 0;
+        }
+        break;
+    }
+
+    case WM_NOTIFY: {
+        LPNMHDR hdr = (LPNMHDR)lParam;
+        if (hdr && hdr->idFrom == IDC_TABS && hdr->code == TCN_SELCHANGE) {
+            int sel = TabCtrl_GetCurSel(g_hTabs);
+            ActivateTab(sel);
+            return 0;
+        }
+        break;
+    }
+
+    case WM_SETFOCUS: {
+        TerminalTab* tab = ActiveTab();
+        if (tab) SetFocus(tab->hTerm);
+        break;
+    }
+
+    case WM_TERM_LOG: {
+        LogMsg* log = (LogMsg*)wParam;
+        int idx = FindTabIndexById(log->tabId);
+        if (idx >= 0) TermAppend(idx, log->text, log->color);
+        delete log;
+        return 0;
+    }
+
+    case WM_TERM_PROMPT: {
+        int tabId = (int)wParam;
+        int idx = FindTabIndexById(tabId);
+        if (idx >= 0) PrintPrompt(idx);
+        return 0;
+    }
+
+    case WM_TERM_STATUS: {
+        StatusMsg* st = (StatusMsg*)wParam;
+        int idx = FindTabIndexById(st->tabId);
+        if (idx == g_activeTabIndex) {
+            SetWindowTextW(g_hStatus, st->text.c_str());
+        }
+        delete st;
+        return 0;
+    }
+
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hbrBackground = CreateSolidBrush(CLR_BG);
+    wc.lpszClassName = L"NeuroShellClass";
+    wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+    RegisterClassExW(&wc);
+
+    g_hWnd = CreateWindowExW(
+        0, L"NeuroShellClass", L"NeuroShell  AI Terminal",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1180, 760,
+        NULL, NULL, hInst, NULL
+    );
+
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(g_hWnd, 20, &dark, sizeof(dark));
+    ShowWindow(g_hWnd, nShow);
+    UpdateWindow(g_hWnd);
+
+    MSG msg;
+    while (GetMessage(&msg, NULL, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+    return (int)msg.wParam;
+}
