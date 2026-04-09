@@ -27,6 +27,8 @@ set(SOURCES
     src/NetworkClient.cpp
     src/ShellExecutor.cpp
     src/ConfigManager.cpp
+    src/TaskEngine.cpp
+    src/SafetyPolicy.cpp
 )
 
 # WIN32 entry point hides the console window and creates a proper GUI app

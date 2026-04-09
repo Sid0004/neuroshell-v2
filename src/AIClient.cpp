@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <cctype>
 #include <vector>
+#include <filesystem>
 
 using json = nlohmann::json;
 
 std::string AIClient::apiKey = "";
+std::string AIClient::preferredModel = "";
 
 namespace {
 std::string trimCopy(const std::string& input) {
@@ -50,6 +52,50 @@ std::string lowerCopy(std::string input) {
     return input;
 }
 
+bool containsPhrase(const std::string& haystack, const std::vector<std::string>& phrases) {
+    for (const auto& phrase : phrases) {
+        if (haystack.find(phrase) != std::string::npos) return true;
+    }
+    return false;
+}
+
+AIResponse trySimpleIntent(const std::string& naturalLanguage) {
+    const std::string text = lowerCopy(trimCopy(naturalLanguage));
+    if (text.empty()) {
+        return {"", false, ""};
+    }
+
+    if (containsPhrase(text, {"build project", "build the project", "compile project", "compile the app", "build app", "compile app"})) {
+        return {"cmake --build build --config Release", false, "Simple AI matched a build intent."};
+    }
+
+    if (containsPhrase(text, {"run tests", "test project", "run test", "execute tests", "test the project"})) {
+        return {"ctest --test-dir build --output-on-failure", false, "Simple AI matched a test intent."};
+    }
+
+    if (containsPhrase(text, {"run app", "launch app", "start app", "open app", "run neuroshell", "launch neuroshell"})) {
+        return {".\\build\\Release\\neuroshell.exe", false, "Simple AI matched a run intent."};
+    }
+
+    if (containsPhrase(text, {"list files", "show files", "directory listing", "list directory", "show directory"})) {
+        return {"dir", false, "Simple AI matched a directory listing intent."};
+    }
+
+    if (containsPhrase(text, {"current directory", "where am i", "show path", "print path"})) {
+        return {"cd", false, "Simple AI matched a path intent."};
+    }
+
+    if (containsPhrase(text, {"create folder", "make folder", "new folder", "mkdir"})) {
+        return {"mkdir folder", false, "Simple AI matched a folder creation intent."};
+    }
+
+    if (containsPhrase(text, {"delete folder", "remove folder", "delete file", "remove file", "delete item", "remove item"})) {
+        return {"", true, "That request looks destructive. Please use an explicit command so it can be reviewed before execution."};
+    }
+
+    return {"", false, ""};
+}
+
 bool containsAny(const std::string& haystack, const std::vector<std::string>& needles) {
     for (const auto& needle : needles) {
         if (haystack.find(needle) != std::string::npos) return true;
@@ -75,12 +121,41 @@ std::string summarizeApiError(const std::string& message, const std::string& mod
 }
 
 void AIClient::setApiKey(const std::string& key) { apiKey = key; }
+void AIClient::setPreferredModel(const std::string& model) { preferredModel = trimCopy(model); }
+std::string AIClient::getPreferredModel() { return preferredModel; }
+
+std::vector<std::string> AIClient::supportedModels() {
+    return {
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-1.5-flash"
+    };
+}
 
 AIResponse AIClient::translateCommand(const std::string& naturalLanguage) {
+    AIResponse simple = trySimpleIntent(naturalLanguage);
+    if (!simple.command.empty() || simple.isDangerous) {
+        return simple;
+    }
+
     if (apiKey.empty())
         return {"", false, "API Key not set. Use /key YOUR_KEY inside the terminal."};
 
     std::string headers = "Content-Type: application/json\r\n";
+
+    std::string cwd = std::filesystem::current_path().string();
+    std::string workspaceHint;
+    try {
+        int listed = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::current_path())) {
+            workspaceHint += entry.path().filename().string();
+            workspaceHint += entry.is_directory() ? "/" : "";
+            workspaceHint += ", ";
+            if (++listed >= 12) break;
+        }
+    } catch (...) {
+        workspaceHint = "unavailable";
+    }
 
     // Explicit prompt to force strict machine-readable output.
     std::string prompt =
@@ -88,6 +163,8 @@ AIResponse AIClient::translateCommand(const std::string& naturalLanguage) {
         "Translate the user request into a single valid Windows CMD/PowerShell command. "
         "Prefer cmd-compatible commands unless PowerShell is clearly required. "
         "Do not use GNU make for file/folder actions; use commands like mkdir, rmdir, del, copy, move instead. "
+        "Current directory: " + cwd + ". "
+        "Top entries in current directory: " + workspaceHint + ". "
         "Reply ONLY with a JSON object - no markdown, no explanation outside the JSON. "
         "JSON format: {\"command\":\"<the command>\",\"isDangerous\":<true/false>,\"explanation\":\"<one sentence>\"} "
         "User request: " + naturalLanguage;
@@ -101,10 +178,12 @@ AIResponse AIClient::translateCommand(const std::string& naturalLanguage) {
         {"maxOutputTokens", 256}
     };
 
-    const std::vector<std::string> models = {
-        "gemini-2.5-flash",
-        "gemini-2.0-flash"
-    };
+    std::vector<std::string> models;
+    if (!preferredModel.empty()) {
+        models.push_back(preferredModel);
+    } else {
+        models = supportedModels();
+    }
 
     std::string lastError = "Failed to connect to Gemini API.";
 
@@ -126,6 +205,9 @@ AIResponse AIClient::translateCommand(const std::string& naturalLanguage) {
 
                 // If model is unavailable, try next fallback model.
                 if (summarized.find("Trying fallback model") != std::string::npos) {
+                    if (!preferredModel.empty()) {
+                        return {"", false, "Selected model unavailable: " + preferredModel + ". Use '/model auto' or choose another supported model."};
+                    }
                     lastError = summarized;
                     continue;
                 }

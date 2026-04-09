@@ -18,6 +18,8 @@
 #include "AIClient.h"
 #include "ShellExecutor.h"
 #include "ConfigManager.h"
+#include "SafetyPolicy.h"
+#include "TaskEngine.h"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "winhttp.lib")
@@ -54,6 +56,13 @@ struct TerminalTab {
     bool busy = false;
     bool awaitConfirm = false;
     std::string confirmCmd;
+    std::wstring confirmMode = L"executed";
+    bool requireExactYes = false;
+    std::string exactToken = "YES";
+    TaskPlan activeTask;
+    size_t activeTaskStep = 0;
+    bool taskRunning = false;
+    bool taskAuto = false;
     std::vector<std::wstring> history;
     int histIdx = -1;
     LONG promptStart = 0;
@@ -124,6 +133,31 @@ std::string LowerCopy(std::string s) {
     return s;
 }
 
+std::string NormalizeUserCommand(const std::string& raw) {
+    std::string cmd = Trim(raw);
+    if (cmd.empty()) return cmd;
+
+    std::string lower = LowerCopy(cmd);
+
+    // Common typo normalization for high-frequency intents.
+    if (lower == "task bild") return "/task build";
+    if (lower.rfind("task bild ", 0) == 0) {
+        return "/task build " + cmd.substr(10);
+    }
+
+    // Allow slashless app commands for better UX.
+    const std::vector<std::string> slashless = {
+        "task", "model", "policy", "history", "help", "clear", "exit", "key"
+    };
+    for (const auto& k : slashless) {
+        if (lower == k || lower.rfind(k + " ", 0) == 0) {
+            return "/" + cmd;
+        }
+    }
+
+    return cmd;
+}
+
 std::wstring FormatTimestamp(const SYSTEMTIME& st) {
     wchar_t buf[64];
     swprintf_s(buf, L"%04d-%02d-%02d %02d:%02d:%02d",
@@ -192,7 +226,7 @@ void UpdateStatusForActive(const std::wstring& fallback = L"  Ready") {
         return;
     }
     if (tab->awaitConfirm) {
-        SetWindowTextW(g_hStatus, L"  Awaiting confirmation (Y/n)");
+        SetWindowTextW(g_hStatus, tab->requireExactYes ? L"  Awaiting confirmation (YES)" : L"  Awaiting confirmation (Y/n)");
     } else if (tab->busy) {
         SetWindowTextW(g_hStatus, L"  Running...");
     } else {
@@ -263,7 +297,7 @@ void PrintBanner(int tabIndex) {
     TermLine(tabIndex, L"  -------------------------------------------------", CLR_GRAY);
     TermLine(tabIndex, L"  Type any shell command and press Enter.", CLR_INFO);
     TermLine(tabIndex, L"  Or type plain English and AI will translate it.", CLR_INFO);
-    TermLine(tabIndex, L"  /key [KEY]  /clear  /history  /help  /exit", CLR_GRAY);
+    TermLine(tabIndex, L"  /key [KEY]  /model [name]  /task [goal]  /clear  /history  /help  /exit", CLR_GRAY);
     TermLine(tabIndex, L"  -------------------------------------------------", CLR_GRAY);
 
     ConfigManager::loadConfig();
@@ -274,6 +308,7 @@ void PrintBanner(int tabIndex) {
         AIClient::setApiKey(key);
         TermLine(tabIndex, L"  [OK] API key loaded.", CLR_GREEN);
     }
+    TermLine(tabIndex, ToW("  [Policy] " + SafetyPolicy::modeLabel(SafetyPolicy::getMode())), CLR_INFO);
 }
 
 std::wstring GetCurrentInput(int tabIndex) {
@@ -304,7 +339,7 @@ static const char* g_knownCmds[] = {
     "powershell","python","node","npm","git","code","notepad","calc",
     "explorer","wmic","sc","net","nslookup","tracert","wsl","cmake","make",
     "cargo","go","java","javac","pip","conda","chkdsk","sfc","attrib",
-    "icacls","diskpart","/key","/clear","/history","/help","/exit","ask"
+    "icacls","diskpart","/key","/model","/policy","/task","/clear","/history","/help","/exit","ask"
 };
 
 bool IsNaturalLanguage(const std::string& cmd) {
@@ -365,7 +400,72 @@ void PostStatus(int tabId, const std::wstring& text) {
 }
 
 // ---------------- Actions ----------------
-void ExecuteConfirmedShellCommand(int tabId, const std::string& cmd);
+void ExecuteConfirmedShellCommand(int tabId, const std::string& cmd, const std::wstring& mode);
+void QueueTaskStep(int tabIndex);
+
+void ArmCommandConfirmation(int tabIndex, const std::string& command, const std::wstring& mode, const std::wstring& contextLine) {
+    if (tabIndex < 0 || tabIndex >= static_cast<int>(g_tabs.size())) return;
+    TerminalTab& tab = g_tabs[tabIndex];
+
+    PolicyDecision policy = SafetyPolicy::evaluate(command);
+    if (policy.blocked) {
+        PostLog(tab.id, ToW("  [Blocked] " + policy.reason), CLR_WARN);
+        PostStatus(tab.id, L"  Blocked by safety policy");
+        PostPrompt(tab.id);
+        return;
+    }
+
+    tab.confirmCmd = command;
+    tab.confirmMode = mode;
+    tab.awaitConfirm = true;
+    tab.requireExactYes = policy.requireExactYes;
+
+    const std::wstring confirmHint = tab.requireExactYes
+        ? L"Type YES to execute"
+        : L"Execute this command? (Y/n)";
+
+    PostLog(tab.id, L"  ------------------------------------------", CLR_GRAY);
+    if (!contextLine.empty()) {
+        PostLog(tab.id, contextLine, CLR_INFO);
+    }
+    PostLog(tab.id, ToW("  Command:     " + command), CLR_AI);
+    PostLog(tab.id, ToW("  Risk:        " + SafetyPolicy::riskLabel(policy.level) + " - " + policy.reason),
+        policy.level == RiskLevel::Low ? CLR_INFO : CLR_WARN);
+    PostLog(tab.id, L"  " + confirmHint, CLR_INPUT);
+    PostLog(tab.id, L"  ------------------------------------------", CLR_GRAY);
+    PostStatus(tab.id, tab.requireExactYes ? L"  Awaiting confirmation (YES)" : L"  Awaiting confirmation (Y/n)");
+    PostPrompt(tab.id);
+}
+
+void QueueTaskStep(int tabIndex) {
+    if (tabIndex < 0 || tabIndex >= static_cast<int>(g_tabs.size())) return;
+    TerminalTab& tab = g_tabs[tabIndex];
+    if (!tab.taskRunning || tab.activeTask.steps.empty() || tab.activeTaskStep >= tab.activeTask.steps.size()) return;
+
+    const TaskStep& step = tab.activeTask.steps[tab.activeTaskStep];
+    const std::wstring ctx = L"  Task step " + std::to_wstring(tab.activeTaskStep + 1) + L"/" +
+        std::to_wstring(tab.activeTask.steps.size()) + L": " + ToW(step.title);
+
+    PolicyDecision policy = SafetyPolicy::evaluate(step.command);
+    if (policy.blocked) {
+        PostLog(tab.id, ToW("  [Task] Blocked step: " + policy.reason), CLR_WARN);
+        tab.taskRunning = false;
+        tab.taskAuto = false;
+        tab.activeTask.steps.clear();
+        tab.activeTaskStep = 0;
+        PostStatus(tab.id, L"  Task blocked by policy");
+        PostPrompt(tab.id);
+        return;
+    }
+
+    if (tab.taskAuto && !policy.requireExactYes && policy.level != RiskLevel::High && policy.level != RiskLevel::Critical) {
+        PostLog(tab.id, L"  [Task] Auto-running safe step.", CLR_GREEN);
+        ExecuteConfirmedShellCommand(tab.id, step.command, L"task-step");
+        return;
+    }
+
+    ArmCommandConfirmation(tabIndex, step.command, L"task-step", ctx);
+}
 
 void RouteToAI(int tabId, const std::string& query) {
     int tabIndex = FindTabIndexById(tabId);
@@ -399,17 +499,11 @@ void RouteToAI(int tabId, const std::string& query) {
         PostLog(tabId, ToW("  Command:     " + resp.command), CLR_AI);
         PostLog(tabId, ToW("  Explanation: " + resp.explanation), CLR_INFO);
         if (resp.isDangerous) PostLog(tabId, L"  [!] WARNING: Potentially destructive!", CLR_WARN);
-        PostLog(tabId, L"  ------------------------------------------", CLR_GRAY);
-        PostLog(tabId, L"  Execute? (Y/n)", CLR_INPUT);
-
         {
             std::lock_guard<std::mutex> lock(g_stateMtx);
-            g_tabs[idx].confirmCmd = resp.command;
-            g_tabs[idx].awaitConfirm = true;
             g_tabs[idx].busy = false;
         }
-        PostStatus(tabId, L"  Awaiting confirmation (Y/n)");
-        PostPrompt(tabId);
+        ArmCommandConfirmation(idx, resp.command, L"ai-executed", ToW("  Explanation: " + resp.explanation));
     }).detach();
 }
 
@@ -434,21 +528,39 @@ void RunCommand(int tabIndex, const std::wstring& wInput) {
     if (tabIndex < 0 || tabIndex >= static_cast<int>(g_tabs.size())) return;
 
     TerminalTab& tab = g_tabs[tabIndex];
-    std::string cmd = Trim(ToA(wInput));
+    std::string cmd = NormalizeUserCommand(ToA(wInput));
+    std::string cmdLower = LowerCopy(cmd);
     if (cmd.empty()) {
         PrintPrompt(tabIndex);
         return;
     }
 
     if (tab.awaitConfirm) {
-        if (cmd == "Y" || cmd == "y") {
+        bool accepted = false;
+        if (tab.requireExactYes) {
+            accepted = (cmd == tab.exactToken);
+        } else {
+            accepted = (cmd.empty() || cmd == "Y" || cmd == "y");
+        }
+
+        if (accepted) {
             TermLine(tabIndex, L"  [Running...]", CLR_GREEN);
             std::string toRun = tab.confirmCmd;
+            std::wstring mode = tab.confirmMode;
             tab.awaitConfirm = false;
-            ExecuteConfirmedShellCommand(tab.id, toRun);
+            tab.requireExactYes = false;
+            ExecuteConfirmedShellCommand(tab.id, toRun, mode);
         } else {
+            const bool wasTaskStep = (tab.confirmMode == L"task-step");
             tab.awaitConfirm = false;
+            tab.requireExactYes = false;
             tab.busy = false;
+            if (wasTaskStep) {
+                tab.taskRunning = false;
+                tab.taskAuto = false;
+                tab.activeTask.steps.clear();
+                tab.activeTaskStep = 0;
+            }
             TermLine(tabIndex, L"  [Cancelled]", CLR_WARN);
             PostStatus(tab.id, L"  Ready");
             PrintPrompt(tabIndex);
@@ -494,11 +606,43 @@ void RunCommand(int tabIndex, const std::wstring& wInput) {
     }
     if (cmd == "/help") {
         TermLine(tabIndex, L"  /key [KEY]   Set Gemini API key", CLR_AI);
+        TermLine(tabIndex, L"  /model [name] Select fixed Gemini model", CLR_INFO);
+        TermLine(tabIndex, L"  /policy [strict|balanced|off]  Set safety policy mode", CLR_INFO);
         TermLine(tabIndex, L"  /clear       Clear current tab", CLR_INFO);
         TermLine(tabIndex, L"  /history     Show tab command history", CLR_INFO);
+        TermLine(tabIndex, L"  /task [goal] Build deterministic multi-step plan", CLR_INFO);
+        TermLine(tabIndex, L"  /task run    Run current plan step-by-step", CLR_INFO);
+        TermLine(tabIndex, L"  /task auto   Run plan in autopilot for low-risk steps", CLR_INFO);
+        TermLine(tabIndex, L"  /task status Show current task progress", CLR_INFO);
+        TermLine(tabIndex, L"  /task cancel Cancel current plan", CLR_INFO);
+        TermLine(tabIndex, L"  Tip: / is optional for app commands (e.g. 'model', 'task build')", CLR_INFO);
         TermLine(tabIndex, L"  /exit        Quit", CLR_INFO);
         TermLine(tabIndex, L"  + button     Open new tab", CLR_INFO);
-        TermLine(tabIndex, L"  History btn  Popup full tab history", CLR_INFO);
+        TermLine(tabIndex, L"  History btn  Toggle history sidebar", CLR_INFO);
+        PrintPrompt(tabIndex);
+        return;
+    }
+
+    if (cmdLower == "/policy" || cmdLower.rfind("/policy ", 0) == 0) {
+        std::string arg = cmd.size() > 8 ? LowerCopy(Trim(cmd.substr(8))) : "";
+        if (arg.empty()) {
+            TermLine(tabIndex, ToW("  [Policy] Current mode: " + SafetyPolicy::modeLabel(SafetyPolicy::getMode())), CLR_INFO);
+            TermLine(tabIndex, L"  Usage: /policy strict | /policy balanced | /policy off", CLR_INFO);
+            PrintPrompt(tabIndex);
+            return;
+        }
+
+        if (arg == "strict") SafetyPolicy::setMode(PolicyMode::Strict);
+        else if (arg == "balanced") SafetyPolicy::setMode(PolicyMode::Balanced);
+        else if (arg == "off") SafetyPolicy::setMode(PolicyMode::Off);
+        else {
+            TermLine(tabIndex, L"  Invalid policy mode. Use strict|balanced|off.", CLR_WARN);
+            PrintPrompt(tabIndex);
+            return;
+        }
+
+        TermLine(tabIndex, ToW("  [Policy] Mode set to " + SafetyPolicy::modeLabel(SafetyPolicy::getMode())), CLR_GREEN);
+        PostStatus(tab.id, ToW("  Policy: " + SafetyPolicy::modeLabel(SafetyPolicy::getMode())));
         PrintPrompt(tabIndex);
         return;
     }
@@ -508,6 +652,138 @@ void RunCommand(int tabIndex, const std::wstring& wInput) {
         AIClient::setApiKey(key);
         TermLine(tabIndex, L"  [OK] API key saved.", CLR_GREEN);
         PrintPrompt(tabIndex);
+        return;
+    }
+
+    if (cmdLower == "/model" || cmdLower.rfind("/model ", 0) == 0) {
+        std::string arg = cmd.size() > 7 ? Trim(cmd.substr(7)) : "";
+        if (arg.empty()) {
+            std::string active = AIClient::getPreferredModel();
+            if (active.empty()) active = "auto";
+            TermLine(tabIndex, ToW("  [Model] Active: " + active), CLR_INFO);
+            TermLine(tabIndex, L"  Supported models:", CLR_INFO);
+            for (const auto& m : AIClient::supportedModels()) {
+                TermLine(tabIndex, ToW("  - " + m), CLR_INFO);
+            }
+            TermLine(tabIndex, L"  Use '/model auto' for fallback routing.", CLR_INFO);
+            PrintPrompt(tabIndex);
+            return;
+        }
+
+        std::string lowerArg = LowerCopy(arg);
+        if (lowerArg == "auto") {
+            AIClient::setPreferredModel("");
+            TermLine(tabIndex, L"  [Model] Set to AUTO fallback mode.", CLR_GREEN);
+            PrintPrompt(tabIndex);
+            return;
+        }
+
+        bool found = false;
+        for (const auto& m : AIClient::supportedModels()) {
+            if (m == arg) {
+                found = true;
+                break;
+            }
+        }
+
+        if (!found) {
+            TermLine(tabIndex, L"  Unknown model. Run '/model' to list supported models.", CLR_WARN);
+            PrintPrompt(tabIndex);
+            return;
+        }
+
+        AIClient::setPreferredModel(arg);
+        TermLine(tabIndex, ToW("  [Model] Preferred model set: " + arg), CLR_GREEN);
+        PrintPrompt(tabIndex);
+        return;
+    }
+
+    if (cmdLower == "/task" || cmdLower.rfind("/task ", 0) == 0) {
+        std::string taskArg = cmd.size() > 6 ? Trim(cmd.substr(6)) : "";
+        std::string taskArgLower = LowerCopy(taskArg);
+
+        if (taskArg.empty()) {
+            TermLine(tabIndex, L"  Task Engine usage:", CLR_AI);
+            TermLine(tabIndex, L"  /task build", CLR_INFO);
+            TermLine(tabIndex, L"  /task test", CLR_INFO);
+            TermLine(tabIndex, L"  /task build and run", CLR_INFO);
+            TermLine(tabIndex, L"  /task health check", CLR_INFO);
+            TermLine(tabIndex, L"  /task run", CLR_INFO);
+            TermLine(tabIndex, L"  /task auto", CLR_INFO);
+            TermLine(tabIndex, L"  /task status", CLR_INFO);
+            TermLine(tabIndex, L"  /task cancel", CLR_INFO);
+            PrintPrompt(tabIndex);
+            return;
+        }
+
+        if (taskArgLower == "cancel") {
+            tab.taskRunning = false;
+            tab.taskAuto = false;
+            tab.activeTask.steps.clear();
+            tab.activeTaskStep = 0;
+            TermLine(tabIndex, L"  [Task] Cancelled active task plan.", CLR_WARN);
+            PrintPrompt(tabIndex);
+            return;
+        }
+
+        if (taskArgLower == "status") {
+            if (tab.activeTask.steps.empty()) {
+                TermLine(tabIndex, L"  [Task] No active plan.", CLR_INFO);
+            } else {
+                TermLine(tabIndex, ToW("  [Task] Goal: " + tab.activeTask.goal), CLR_AI);
+                TermLine(tabIndex, L"  [Task] Progress: " + std::to_wstring(tab.activeTaskStep + 1) + L"/" + std::to_wstring(tab.activeTask.steps.size()), CLR_INFO);
+                TermLine(tabIndex, ToW("  [Task] Mode: " + std::string(tab.taskAuto ? "AUTO" : "STEP")), CLR_INFO);
+            }
+            PrintPrompt(tabIndex);
+            return;
+        }
+
+        if (taskArgLower == "run" || taskArgLower == "auto") {
+            if (tab.activeTask.steps.empty()) {
+                TermLine(tabIndex, L"  [Task] No active plan. Create one with /task <goal>.", CLR_WARN);
+                PrintPrompt(tabIndex);
+                return;
+            }
+            if (tab.taskRunning) {
+                TermLine(tabIndex, L"  [Task] A task is already running.", CLR_WARN);
+                PrintPrompt(tabIndex);
+                return;
+            }
+
+            tab.taskRunning = true;
+            tab.taskAuto = (taskArgLower == "auto");
+            tab.activeTaskStep = 0;
+            TermLine(tabIndex, ToW("  [Task] Starting in " + std::string(tab.taskAuto ? "AUTO" : "STEP") + " mode."), CLR_GREEN);
+            QueueTaskStep(tabIndex);
+            return;
+        }
+
+        TaskPlan plan = TaskEngine::buildPlan(taskArg);
+        if (plan.steps.empty()) {
+            TermLine(tabIndex, L"  [Task] No deterministic plan for that goal yet.", CLR_WARN);
+            TermLine(tabIndex, L"  Try goals like: /task build, /task test, /task build and run", CLR_INFO);
+            PrintPrompt(tabIndex);
+            return;
+        }
+
+        tab.activeTask = plan;
+        tab.activeTaskStep = 0;
+        tab.taskRunning = false;
+        tab.taskAuto = false;
+        TermLine(tabIndex, ToW("  [Task] Plan created: " + plan.goal), CLR_AI);
+        for (size_t i = 0; i < plan.steps.size(); ++i) {
+            TermLine(tabIndex, L"  " + std::to_wstring(i + 1) + L". " + ToW(plan.steps[i].title) + L" -> " + ToW(plan.steps[i].command), CLR_INFO);
+        }
+        TermLine(tabIndex, L"  Run with /task run  or  /task auto", CLR_GREEN);
+        PrintPrompt(tabIndex);
+        return;
+    }
+
+    std::string deterministicCmd;
+    std::string deterministicWhy;
+    if (TaskEngine::tryDeterministicIntent(cmd, deterministicCmd, deterministicWhy)) {
+        AddHistoryEntry(tab.id, tab.title, ToW(cmd), L"deterministic-input");
+        ArmCommandConfirmation(tabIndex, deterministicCmd, L"deterministic-executed", ToW("  " + deterministicWhy));
         return;
     }
 
@@ -522,18 +798,10 @@ void RunCommand(int tabIndex, const std::wstring& wInput) {
         return;
     }
 
-    // Confirm every executable shell command.
-    tab.confirmCmd = cmd;
-    tab.awaitConfirm = true;
-    PostLog(tab.id, L"  ------------------------------------------", CLR_GRAY);
-    PostLog(tab.id, ToW("  Command:     " + cmd), CLR_AI);
-    PostLog(tab.id, L"  Execute this command? (Y/n)", CLR_INPUT);
-    PostLog(tab.id, L"  ------------------------------------------", CLR_GRAY);
-    PostStatus(tab.id, L"  Awaiting confirmation (Y/n)");
-    PrintPrompt(tabIndex);
+    ArmCommandConfirmation(tabIndex, cmd, L"executed", L"");
 }
 
-void ExecuteConfirmedShellCommand(int tabId, const std::string& cmd) {
+void ExecuteConfirmedShellCommand(int tabId, const std::string& cmd, const std::wstring& mode) {
     int idx = FindTabIndexById(tabId);
     if (idx < 0) return;
 
@@ -542,7 +810,7 @@ void ExecuteConfirmedShellCommand(int tabId, const std::string& cmd) {
         g_tabs[idx].busy = true;
     }
     PostStatus(tabId, L"  Running...");
-    std::thread([tabId, cmd]() {
+    std::thread([tabId, cmd, mode]() {
         CommandResult run = ShellExecutor::execute(cmd);
         int idx = FindTabIndexById(tabId);
         if (idx >= 0) {
@@ -550,8 +818,37 @@ void ExecuteConfirmedShellCommand(int tabId, const std::string& cmd) {
                 std::lock_guard<std::mutex> lock(g_stateMtx);
                 g_tabs[idx].busy = false;
             }
-            AddHistoryEntry(g_tabs[idx].id, g_tabs[idx].title, ToW(cmd), L"executed");
+            AddHistoryEntry(g_tabs[idx].id, g_tabs[idx].title, ToW(cmd), mode);
             if (!run.output.empty()) PostLog(tabId, ToW(run.output), CLR_OUTPUT);
+
+            if (mode == L"task-step") {
+                bool queueNext = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_stateMtx);
+                    if (g_tabs[idx].taskRunning) {
+                        if (run.exitCode == 0 && g_tabs[idx].activeTaskStep + 1 < g_tabs[idx].activeTask.steps.size()) {
+                            g_tabs[idx].activeTaskStep += 1;
+                            queueNext = true;
+                        } else {
+                            if (run.exitCode != 0) {
+                                PostLog(tabId, L"  [Task] Step failed; task stopped.", CLR_WARN);
+                            } else {
+                                PostLog(tabId, L"  [Task] Completed all steps.", CLR_GREEN);
+                            }
+                            g_tabs[idx].taskRunning = false;
+                            g_tabs[idx].taskAuto = false;
+                            g_tabs[idx].activeTask.steps.clear();
+                            g_tabs[idx].activeTaskStep = 0;
+                        }
+                    }
+                }
+
+                if (queueNext) {
+                    QueueTaskStep(idx);
+                    return;
+                }
+            }
+
             PostStatus(tabId, L"  Ready");
             PostPrompt(tabId);
         }
@@ -751,6 +1048,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         CreateTerminalTab(L"Tab 1", true);
         SetWindowTextW(g_hHistory, L"Hide History");
+
+        // Force an initial layout pass and focus assignment on first launch.
+        RECT r = {};
+        GetClientRect(hwnd, &r);
+        SendMessage(hwnd, WM_SIZE, 0, MAKELPARAM(r.right - r.left, r.bottom - r.top));
+        PostMessage(hwnd, WM_SETFOCUS, 0, 0);
         break;
     }
 
