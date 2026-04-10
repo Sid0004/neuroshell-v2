@@ -95,6 +95,9 @@ HWND g_hHistory = NULL;
 HWND g_hHistoryPanel = NULL;
 HWND g_hHistoryList = NULL;
 HFONT g_hFont = NULL;
+HWND g_hHistoryHeader = NULL;
+UINT_PTR g_loaderTimer = 0;
+int g_loaderPhase = 0;
 
 std::vector<TerminalTab> g_tabs;
 int g_activeTabIndex = -1;
@@ -172,6 +175,18 @@ void RefreshHistoryList() {
     if (!g_hHistoryList) return;
     ListView_DeleteAllItems(g_hHistoryList);
 
+    if (g_historyEntries.empty()) {
+        LVITEMW item = {};
+        item.mask = LVIF_TEXT;
+        item.iItem = 0;
+        item.pszText = const_cast<LPWSTR>(L"No commands yet");
+        ListView_InsertItem(g_hHistoryList, &item);
+        ListView_SetItemText(g_hHistoryList, 0, 1, const_cast<LPWSTR>(L"-"));
+        ListView_SetItemText(g_hHistoryList, 0, 2, const_cast<LPWSTR>(L"-"));
+        ListView_SetItemText(g_hHistoryList, 0, 3, const_cast<LPWSTR>(L"Type a command to populate history"));
+        return;
+    }
+
     int row = 0;
     for (auto it = g_historyEntries.rbegin(); it != g_historyEntries.rend(); ++it, ++row) {
         LVITEMW item = {};
@@ -234,6 +249,72 @@ void UpdateStatusForActive(const std::wstring& fallback = L"  Ready") {
         SetWindowTextW(g_hStatus, L"  Running...");
     } else {
         SetWindowTextW(g_hStatus, fallback.c_str());
+    }
+}
+
+std::wstring BuildLoadingText(const std::wstring& base) {
+    static const wchar_t* dots[] = {L"", L".", L"..", L"..."};
+    return base + dots[g_loaderPhase % 4];
+}
+
+void RefreshStatusForActiveTab() {
+    TerminalTab* tab = ActiveTab();
+    if (!tab) {
+        SetWindowTextW(g_hStatus, L"  Ready");
+        return;
+    }
+
+    if (tab->awaitConfirm) {
+        const std::wstring base = tab->requireExactYes ? L"  Awaiting confirmation (YES)" : L"  Awaiting confirmation (Y/n)";
+        const std::wstring text = BuildLoadingText(base);
+        SetWindowTextW(g_hStatus, text.c_str());
+    } else if (tab->busy) {
+        const std::wstring text = BuildLoadingText(L"  AI thinking");
+        SetWindowTextW(g_hStatus, text.c_str());
+    }
+}
+
+void UpdateHistoryHeader() {
+    if (!g_hHistoryHeader) return;
+    SetWindowTextW(g_hHistoryHeader, g_historyVisible ? L"Recent Commands" : L"Recent Commands (hidden)");
+}
+
+void LayoutHistoryPane(HWND hwnd) {
+    if (!g_hHistoryPanel || !g_hHistoryList) return;
+
+    RECT client = {};
+    GetClientRect(hwnd, &client);
+
+    int W = client.right - client.left;
+    int H = client.bottom - client.top;
+    RECT statusRect = {};
+    GetWindowRect(g_hStatus, &statusRect);
+    int statusH = statusRect.bottom - statusRect.top;
+
+    const int topH = 36;
+    const int sidePanelW = g_historyVisible ? 440 : 0;
+    const int historyGap = 10;
+    const int headerH = 24;
+
+    if (g_historyVisible) {
+        ShowWindow(g_hHistoryPanel, SW_SHOW);
+        SetWindowPos(g_hHistoryPanel, NULL, W - sidePanelW, topH, sidePanelW, H - topH - statusH, SWP_NOZORDER);
+        SetWindowPos(g_hHistoryHeader, NULL, historyGap, 6, sidePanelW - (historyGap * 2), headerH, SWP_NOZORDER);
+        SetWindowPos(g_hHistoryList, NULL, historyGap, 32, sidePanelW - (historyGap * 2), H - topH - statusH - 40, SWP_NOZORDER);
+
+        ListView_SetColumnWidth(g_hHistoryList, 0, 130);
+        ListView_SetColumnWidth(g_hHistoryList, 1, 70);
+        ListView_SetColumnWidth(g_hHistoryList, 2, 90);
+        ListView_SetColumnWidth(g_hHistoryList, 3, max(160, sidePanelW - 320));
+    } else {
+        ShowWindow(g_hHistoryPanel, SW_HIDE);
+    }
+
+    int termWidth = W - sidePanelW;
+    if (termWidth < 200) termWidth = 200;
+
+    for (auto& tab : g_tabs) {
+        SetWindowPos(tab.hTerm, NULL, 0, topH, termWidth, H - topH - statusH, SWP_NOZORDER);
     }
 }
 
@@ -1069,6 +1150,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             hwnd, (HMENU)IDC_HISTORY_PANEL, GetModuleHandle(NULL), NULL
         );
 
+        g_hHistoryHeader = CreateWindowExW(
+            0, L"STATIC", L"Recent Commands",
+            WS_CHILD | WS_VISIBLE,
+            0, 0, 100, 24,
+            g_hHistoryPanel, NULL, GetModuleHandle(NULL), NULL
+        );
+        SendMessageW(g_hHistoryHeader, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
         g_hHistoryList = CreateWindowExW(
             WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
             WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
@@ -1090,12 +1179,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         col.pszText = const_cast<LPWSTR>(L"Command"); col.cx = 420; col.iSubItem = 3;
         ListView_InsertColumn(g_hHistoryList, 3, &col);
 
+        RefreshHistoryList();
+
         g_hStatus = CreateWindowExW(
             0, STATUSCLASSNAMEW, L"  Ready",
             WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
             0, 0, 0, 0,
             hwnd, (HMENU)IDC_STAT, GetModuleHandle(NULL), NULL
         );
+
+        g_loaderTimer = SetTimer(hwnd, 1, 350, NULL);
 
         CreateTerminalTab(L"Tab 1", true);
         SetWindowTextW(g_hHistory, L"Hide History");
@@ -1109,39 +1202,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_SIZE: {
-        int W = LOWORD(lParam);
-        int H = HIWORD(lParam);
-
         SendMessage(g_hStatus, WM_SIZE, 0, 0);
-        RECT statusRect = {};
-        GetWindowRect(g_hStatus, &statusRect);
-        int statusH = statusRect.bottom - statusRect.top;
+        RECT r = {};
+        GetClientRect(hwnd, &r);
+        int W = r.right - r.left;
+        int H = r.bottom - r.top;
 
         const int topH = 36;
         const int historyW = 88;
         const int addW = 96;
         const int gap = 8;
-        const int sidePanelW = g_historyVisible ? 420 : 0;
+        const int sidePanelW = g_historyVisible ? 440 : 0;
 
         int tabsW = max(220, W - historyW - addW - (gap * 3));
         SetWindowPos(g_hTabs, NULL, gap, 4, tabsW, topH - 6, SWP_NOZORDER);
         SetWindowPos(g_hAddTab, NULL, gap + tabsW + gap, 4, addW, topH - 8, SWP_NOZORDER);
         SetWindowPos(g_hHistory, NULL, gap + tabsW + gap + addW + gap, 4, historyW, topH - 8, SWP_NOZORDER);
 
-        if (g_historyVisible) {
-            ShowWindow(g_hHistoryPanel, SW_SHOW);
-            SetWindowPos(g_hHistoryPanel, NULL, W - sidePanelW, topH, sidePanelW, H - topH - statusH, SWP_NOZORDER);
-            SetWindowPos(g_hHistoryList, NULL, 0, 0, sidePanelW, H - topH - statusH, SWP_NOZORDER);
-        } else {
-            ShowWindow(g_hHistoryPanel, SW_HIDE);
-        }
-
-        int termWidth = W - sidePanelW;
-        if (termWidth < 200) termWidth = 200;
-
-        for (auto& tab : g_tabs) {
-            SetWindowPos(tab.hTerm, NULL, 0, topH, termWidth, H - topH - statusH, SWP_NOZORDER);
-        }
+        LayoutHistoryPane(hwnd);
         break;
     }
 
@@ -1203,7 +1281,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    case WM_TIMER: {
+        if (wParam == g_loaderTimer) {
+            ++g_loaderPhase;
+            RefreshStatusForActiveTab();
+        }
+        return 0;
+    }
+
     case WM_DESTROY:
+        if (g_loaderTimer) KillTimer(hwnd, g_loaderTimer);
         PostQuitMessage(0);
         return 0;
     }
