@@ -12,6 +12,7 @@ Traditional terminals are powerful but not beginner-friendly. Pure AI command wr
 ### Solution
 NeuroShell provides:
 - Simple local intent translation for common commands
+- Local model fallback for high-volume requests
 - Natural language to command translation (Gemini API fallback)
 - Deterministic built-in actions for reliability
 - Safety policy engine with risk scoring and blocking
@@ -46,6 +47,7 @@ Users can execute shell workflows faster with safety checks, while still retaini
 - AI command suggestion with explanation
 - Confirmation before execution
 - Model selection:
+  - `local` (Ollama / localhost:11434)
   - `gemini-2.5-flash`
   - `gemini-2.0-flash`
   - `gemini-1.5-flash`
@@ -110,6 +112,7 @@ Note: Slash is optional for app commands in many cases (example: `model`, `task 
            |                 +----------------+
            +---------------> | AI Client      |
                              | (local rules + |
+                             |  local model + |
                              |  Gemini API)   |
                              +----------------+
 ```
@@ -198,7 +201,6 @@ How can we improve terminal usability with AI without sacrificing safety, predic
 - Task report export (`/task export`) for audits and presentations
 - Git-native change plans (preview diff -> apply -> build/test)
 - Policy profiles per workspace/project
-- Local/offline model provider support
 - Retrieval-augmented workspace understanding
 
 ---
@@ -300,14 +302,14 @@ For the deterministic intent paths (build, test, run), the app **works entirely 
 ### Q7: "Why not use a local/offline model like Llama or Phi?"
 
 **Answer:**
-Great question. We designed the AI client layer to be **swappable** — the `AIClient` class abstracts the model call, so replacing it with a local GGUF/ONNX model would require changing only that module.
+We already support a local backend first, using an Ollama-style server on `localhost:11434` for high-volume requests. The `AIClient` class is still swappable, so if we want to change the local model family later, we only need to update that module.
 
-We used Gemini for the demo because:
-- Gemini Flash models are free-tier accessible
-- Very low latency for command generation (< 1s typical)
-- High accuracy for shell command translation tasks
+We still keep Gemini as the cloud fallback because:
+- It is useful when the local model is not installed or not running
+- It gives us a backup path if the local server is unavailable
+- It lets the app keep working even when one backend fails
 
-In production or an offline-required environment, a local model like Phi-3 Mini or Llama 3 could replace Gemini with no changes to the rest of the system.
+For the highest request volume with no API quota pressure, the local backend is the preferred path.
 
 ---
 

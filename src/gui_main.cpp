@@ -149,6 +149,9 @@ std::string NormalizeUserCommand(const std::string& raw) {
     const std::vector<std::string> slashless = {
         "task", "model", "policy", "history", "help", "clear", "exit", "key"
     };
+    if (lower == "local" || lower.rfind("local ", 0) == 0) {
+        return "/model local" + cmd.substr(5);
+    }
     for (const auto& k : slashless) {
         if (lower == k || lower.rfind(k + " ", 0) == 0) {
             return "/" + cmd;

@@ -18,3 +18,13 @@ msbuild_log.txt
 # Runtime/local files
 neuroshell_history.txt
 *.tmp
+
+# Auto-downloaded by CMake — do not commit
+src/nlohmann/json.hpp
+
+# Large unused vendor libraries — not part of the build
+vendor/
+
+# Config file with API key (stored at ~/.neuroshell.json, not here, but just in case)
+*.neuroshell.json
+neuroshell_config.json
