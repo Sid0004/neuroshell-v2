@@ -11,11 +11,21 @@
 
 using json = nlohmann::json;
 
-std::string AIClient::apiKey = "";
+std::string AIClient::geminiApiKey = "";
+std::string AIClient::groqApiKey = "";
 std::string AIClient::preferredModel = "";
 
 namespace {
 constexpr const char* kLocalModelName = "qwen2.5:3b";
+const std::vector<std::string> kGroqModels = {
+    "groq-llama-3.1-8b-instant",
+    "groq-llama-3.3-70b-versatile"
+};
+const std::vector<std::string> kGeminiModels = {
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash"
+};
 
 std::string trimCopy(const std::string& input) {
     size_t first = input.find_first_not_of(" \t\r\n");
@@ -82,6 +92,24 @@ bool containsAny(const std::string& haystack, const std::vector<std::string>& ne
         if (haystack.find(needle) != std::string::npos) return true;
     }
     return false;
+}
+
+bool startsWith(const std::string& text, const std::string& prefix) {
+    return text.rfind(prefix, 0) == 0;
+}
+
+bool isGroqModel(const std::string& model) {
+    const std::string lower = lowerCopy(model);
+    return startsWith(lower, "groq-") ||
+           lower == "llama-3.1-8b-instant" ||
+           lower == "llama-3.3-70b-versatile";
+}
+
+std::string toGroqApiModelId(const std::string& model) {
+    const std::string lower = lowerCopy(model);
+    if (lower == "groq-llama-3.1-8b-instant") return "llama-3.1-8b-instant";
+    if (lower == "groq-llama-3.3-70b-versatile") return "llama-3.3-70b-versatile";
+    return model;
 }
 
 AIResponse trySimpleIntent(const std::string& naturalLanguage) {
@@ -167,6 +195,22 @@ std::string summarizeApiError(const std::string& message, const std::string& mod
     return "Gemini API Error (" + model + "): " + message;
 }
 
+std::string summarizeGroqError(const std::string& message, const std::string& model) {
+    const std::string lower = lowerCopy(message);
+
+    if (containsAny(lower, {"quota", "rate limit", "429", "too many requests"})) {
+        return "Groq quota/rate limit reached for " + model + ". Wait and retry.";
+    }
+    if (containsAny(lower, {"api key", "unauthorized", "forbidden", "401", "403"})) {
+        return "Groq authentication/permission error. Check your GROQ API key.";
+    }
+    if (containsAny(lower, {"model", "not found", "unsupported"})) {
+        return "Groq model unavailable: " + model + ". Trying fallback model.";
+    }
+
+    return "Groq API Error (" + model + "): " + message;
+}
+
 AIResponse tryLocalModel(const std::string& naturalLanguage) {
     json body;
     body["model"] = kLocalModelName;
@@ -228,15 +272,122 @@ AIResponse tryLocalModel(const std::string& naturalLanguage) {
         return {"", false, "Failed to parse local model response."};
     }
 }
+
+AIResponse tryGroqModel(const std::string& naturalLanguage, const std::vector<std::string>& models) {
+    if (AIClient::getGroqApiKey().empty()) {
+        return {"", false, "Groq API key not set."};
+    }
+
+    std::string lastError = "Failed to connect to Groq API.";
+    std::string headers = "Content-Type: application/json\r\nAuthorization: Bearer " + AIClient::getGroqApiKey() + "\r\n";
+    const std::string prompt = buildShellPrompt(naturalLanguage);
+
+    for (const auto& model : models) {
+        const std::string apiModel = toGroqApiModelId(model);
+        json body;
+        body["model"] = apiModel;
+        body["messages"] = json::array({
+            { {"role", "user"}, {"content", prompt} }
+        });
+        body["temperature"] = 0.1;
+        body["max_tokens"] = 256;
+
+        std::string raw = NetworkClient::post("https://api.groq.com/openai/v1/chat/completions", headers, body.dump());
+        if (raw.empty()) {
+            lastError = "Failed to connect to Groq API.";
+            continue;
+        }
+
+        try {
+            json resp = json::parse(raw);
+
+            if (resp.contains("error")) {
+                std::string msg;
+                if (resp["error"].is_object()) {
+                    msg = resp["error"].value("message", "Unknown API error");
+                } else {
+                    msg = resp["error"].dump();
+                }
+
+                const std::string summarized = summarizeGroqError(msg, model);
+                if (summarized.find("Trying fallback model") != std::string::npos) {
+                    lastError = summarized;
+                    continue;
+                }
+                return {"", false, summarized};
+            }
+
+            if (!resp.contains("choices") || resp["choices"].empty()) {
+                lastError = "No choices in Groq response from " + model + ".";
+                continue;
+            }
+
+            std::string text = resp["choices"][0]["message"].value("content", "");
+            if (text.empty()) {
+                lastError = "Groq returned an empty response for " + model + ".";
+                continue;
+            }
+
+            auto stripFences = [](std::string s) -> std::string {
+                std::regex fenceStart(R"(^```[a-zA-Z]*\s*)");
+                std::regex fenceEnd(R"(\s*```\s*$)");
+                s = std::regex_replace(s, fenceStart, "");
+                s = std::regex_replace(s, fenceEnd, "");
+                s.erase(0, s.find_first_not_of(" \t\r\n"));
+                s.erase(s.find_last_not_of(" \t\r\n") + 1);
+                return s;
+            };
+
+            text = stripFences(text);
+
+            auto start = text.find('{');
+            auto end = text.rfind('}');
+            if (start == std::string::npos || end == std::string::npos) {
+                lastError = "Groq response did not contain a JSON object.";
+                continue;
+            }
+
+            text = text.substr(start, end - start + 1);
+            json parsed = json::parse(text);
+
+            AIResponse r;
+            r.command = normalizeCommand(parsed.value("command", ""));
+            r.isDangerous = parsed.value("isDangerous", false);
+            r.explanation = trimCopy(parsed.value("explanation", ""));
+
+            if (r.command.empty()) {
+                lastError = "Groq response did not contain a usable command.";
+                continue;
+            }
+
+            if (r.explanation.empty()) {
+                r.explanation = "Groq model generated a command.";
+            }
+
+            return r;
+        } catch (...) {
+            lastError = "Failed to parse Groq response from " + model + ".";
+            continue;
+        }
+    }
+
+    return {"", false, lastError};
+}
 } // namespace
 
-void AIClient::setApiKey(const std::string& key) { apiKey = key; }
+void AIClient::setApiKey(const std::string& key) { geminiApiKey = key; }
+void AIClient::setGeminiApiKey(const std::string& key) { geminiApiKey = key; }
+void AIClient::setGroqApiKey(const std::string& key) { groqApiKey = key; }
+std::string AIClient::getGeminiApiKey() { return geminiApiKey; }
+std::string AIClient::getGroqApiKey() { return groqApiKey; }
 void AIClient::setPreferredModel(const std::string& model) { preferredModel = trimCopy(model); }
 std::string AIClient::getPreferredModel() { return preferredModel; }
 
 std::vector<std::string> AIClient::supportedModels() {
     return {
         "local",
+        "groq-llama-3.1-8b-instant",
+        "groq-llama-3.3-70b-versatile",
         "gemini-2.5-flash",
         "gemini-2.0-flash",
         "gemini-1.5-flash"
@@ -256,13 +407,91 @@ AIResponse AIClient::translateCommand(const std::string& naturalLanguage) {
         if (!local.command.empty()) {
             return local;
         }
-        if (apiKey.empty()) {
-            return {"", false, "Local model unavailable. Start Ollama on localhost:11434 or set /key for Gemini fallback."};
+    } else if (preferred == "local") {
+        AIResponse local = tryLocalModel(naturalLanguage);
+        if (!local.command.empty()) {
+            return local;
+        }
+        return {"", false, "Local model unavailable. Start Ollama on localhost:11434."};
+    }
+
+    if (!preferred.empty() && preferred != "auto" && preferred != "local") {
+        if (isGroqModel(preferredModel)) {
+            if (groqApiKey.empty()) {
+                return {"", false, "Groq key not set. Use '/key groq YOUR_KEY' or add groq_api_key in neuroshell.keys.json."};
+            }
+            return tryGroqModel(naturalLanguage, {preferredModel});
+        }
+
+        if (geminiApiKey.empty()) {
+            return {"", false, "Gemini key not set. Use '/key gemini YOUR_KEY' or add gemini_api_key in neuroshell.keys.json."};
+        }
+
+        std::string headers = "Content-Type: application/json\r\n";
+        std::string prompt = buildShellPrompt(naturalLanguage);
+
+        json body;
+        body["contents"] = json::array({
+            { {"parts", json::array({{ {"text", prompt} }}) } }
+        });
+        body["generationConfig"] = {
+            {"temperature", 0.1},
+            {"maxOutputTokens", 256}
+        };
+
+        const std::string url = "https://generativelanguage.googleapis.com/v1/models/" + preferredModel + ":generateContent?key=" + geminiApiKey;
+        std::string raw = NetworkClient::post(url, headers, body.dump());
+        if (raw.empty()) {
+            return {"", false, "Failed to connect to Gemini API."};
+        }
+
+        try {
+            json resp = json::parse(raw);
+
+            if (resp.contains("error")) {
+                std::string msg = resp["error"].value("message", "Unknown API error");
+                return {"", false, summarizeApiError(msg, preferredModel)};
+            }
+
+            if (!resp.contains("candidates") || resp["candidates"].empty()) {
+                return {"", false, "No candidates in API response from " + preferredModel + "."};
+            }
+
+            std::string text = resp["candidates"][0]["content"]["parts"][0]["text"];
+            auto start = text.find('{');
+            auto end = text.rfind('}');
+            if (start == std::string::npos || end == std::string::npos) {
+                return {"", false, "AI response did not contain a JSON object."};
+            }
+
+            text = text.substr(start, end - start + 1);
+            json parsed = json::parse(text);
+
+            AIResponse r;
+            r.command = normalizeCommand(parsed.value("command", ""));
+            r.isDangerous = parsed.value("isDangerous", false);
+            r.explanation = trimCopy(parsed.value("explanation", ""));
+
+            if (r.command.empty()) {
+                return {"", false, "AI response did not contain a usable command."};
+            }
+
+            return r;
+        } catch (...) {
+            return {"", false, "Failed to parse AI response from " + preferredModel + "."};
         }
     }
 
-    if (apiKey.empty()) {
-        return {"", false, "API Key not set. Use /key YOUR_KEY inside the terminal."};
+    AIResponse groq = tryGroqModel(naturalLanguage, kGroqModels);
+    if (!groq.command.empty()) {
+        return groq;
+    }
+
+    if (geminiApiKey.empty()) {
+        if (!groq.explanation.empty() && groq.explanation != "Groq API key not set.") {
+            return {"", false, groq.explanation};
+        }
+        return {"", false, "No cloud keys set. Add keys in neuroshell.keys.json or use '/key groq ...' and '/key gemini ...'."};
     }
 
     std::string headers = "Content-Type: application/json\r\n";
@@ -277,19 +506,10 @@ AIResponse AIClient::translateCommand(const std::string& naturalLanguage) {
         {"maxOutputTokens", 256}
     };
 
-    std::vector<std::string> models;
-    if (!preferredModel.empty() && preferred != "local" && preferred != "auto") {
-        models.push_back(preferredModel);
-    } else {
-        models.push_back("gemini-2.5-flash");
-        models.push_back("gemini-2.0-flash");
-        models.push_back("gemini-1.5-flash");
-    }
-
     std::string lastError = "Failed to connect to Gemini API.";
 
-    for (const auto& model : models) {
-        const std::string url = "https://generativelanguage.googleapis.com/v1/models/" + model + ":generateContent?key=" + apiKey;
+    for (const auto& model : kGeminiModels) {
+        const std::string url = "https://generativelanguage.googleapis.com/v1/models/" + model + ":generateContent?key=" + geminiApiKey;
         std::string raw = NetworkClient::post(url, headers, body.dump());
         if (raw.empty()) {
             lastError = "Failed to connect to Gemini API.";
@@ -302,15 +522,10 @@ AIResponse AIClient::translateCommand(const std::string& naturalLanguage) {
             if (resp.contains("error")) {
                 std::string msg = resp["error"].value("message", "Unknown API error");
                 std::string summarized = summarizeApiError(msg, model);
-
                 if (summarized.find("Trying fallback model") != std::string::npos) {
-                    if (!preferredModel.empty()) {
-                        return {"", false, "Selected model unavailable: " + preferredModel + ". Use '/model auto' or choose another supported model."};
-                    }
                     lastError = summarized;
                     continue;
                 }
-
                 return {"", false, summarized};
             }
 
@@ -332,7 +547,6 @@ AIResponse AIClient::translateCommand(const std::string& naturalLanguage) {
             };
 
             text = stripFences(text);
-
             auto start = text.find('{');
             auto end = text.rfind('}');
             if (start == std::string::npos || end == std::string::npos) {
@@ -354,12 +568,14 @@ AIResponse AIClient::translateCommand(const std::string& naturalLanguage) {
             }
 
             return r;
-
-        } catch (const std::exception&) {
+        } catch (...) {
             lastError = "Failed to parse AI response from " + model + ".";
             continue;
         }
     }
 
+    if (!groq.explanation.empty() && groq.explanation != "Groq API key not set.") {
+        return {"", false, groq.explanation + " | " + lastError};
+    }
     return {"", false, lastError};
 }

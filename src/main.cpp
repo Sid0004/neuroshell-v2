@@ -14,16 +14,17 @@ void trim(std::string &s) {
 
 int main() {
     ConfigManager::loadConfig();
-    AIClient::setApiKey(ConfigManager::getApiKey());
+    AIClient::setGeminiApiKey(ConfigManager::getApiKey("gemini"));
+    AIClient::setGroqApiKey(ConfigManager::getApiKey("groq"));
 
     fmt::print(fg(fmt::color::cyan) | fmt::emphasis::bold, "Welcome to NeuroShell - AI Powered Terminal\n");
     fmt::print("Prefix commands with ");
     fmt::print(fg(fmt::color::yellow), "ask ");
     fmt::print("to use natural language (e.g. 'ask list all files by date').\n");
-    fmt::print("App Commands: /key [GEMINI_API_KEY], /exit\n\n");
+    fmt::print("App Commands: /key [provider] [API_KEY], /exit\n\n");
 
-    if (ConfigManager::getApiKey().empty()) {
-        fmt::print(fg(fmt::color::red), "Warning: Gemini API Key not set! Use '/key YOUR_KEY' first.\n\n");
+    if (ConfigManager::getApiKey("gemini").empty() && ConfigManager::getApiKey("groq").empty()) {
+        fmt::print(fg(fmt::color::red), "Warning: No cloud key set! Use '/key groq YOUR_KEY' or '/key gemini YOUR_KEY'.\n\n");
     }
 
     while (true) {
@@ -36,12 +37,43 @@ int main() {
         
         if (input == "/exit") {
             break;
-        } else if (input.rfind("/key ", 0) == 0) {
-            std::string key = input.substr(5);
-            trim(key);
-            ConfigManager::saveApiKey(key);
-            AIClient::setApiKey(key);
-            fmt::print(fg(fmt::color::green), "API Key saved successfully.\n");
+        } else if (input == "/key" || input.rfind("/key ", 0) == 0) {
+            std::string arg = input.size() > 5 ? input.substr(5) : "";
+            trim(arg);
+
+            if (arg.empty() || arg == "show") {
+                const bool hasGroq = !ConfigManager::getApiKey("groq").empty();
+                const bool hasGemini = !ConfigManager::getApiKey("gemini").empty();
+                fmt::print("Keys file: {}\n", ConfigManager::getWorkspaceConfigPath());
+                fmt::print("groq_api_key: {}\n", hasGroq ? "set" : "not set");
+                fmt::print("gemini_api_key: {}\n", hasGemini ? "set" : "not set");
+                continue;
+            }
+
+            std::string provider = "gemini";
+            std::string key = arg;
+            if (arg.rfind("groq ", 0) == 0) {
+                provider = "groq";
+                key = arg.substr(5);
+                trim(key);
+            } else if (arg.rfind("gemini ", 0) == 0) {
+                provider = "gemini";
+                key = arg.substr(7);
+                trim(key);
+            }
+
+            if (key.empty()) {
+                fmt::print(fg(fmt::color::red), "Missing key. Usage: /key groq YOUR_KEY\n");
+                continue;
+            }
+
+            ConfigManager::saveApiKey(provider, key);
+            if (provider == "groq") {
+                AIClient::setGroqApiKey(key);
+            } else {
+                AIClient::setGeminiApiKey(key);
+            }
+            fmt::print(fg(fmt::color::green), "{} API key saved successfully.\n", provider);
             continue;
         }
 

@@ -300,17 +300,22 @@ void PrintBanner(int tabIndex) {
     TermLine(tabIndex, L"  -------------------------------------------------", CLR_GRAY);
     TermLine(tabIndex, L"  Type any shell command and press Enter.", CLR_INFO);
     TermLine(tabIndex, L"  Or type plain English and AI will translate it.", CLR_INFO);
-    TermLine(tabIndex, L"  /key [KEY]  /model [name]  /task [goal]  /clear  /history  /help  /exit", CLR_GRAY);
+    TermLine(tabIndex, L"  /key [provider] [KEY]  /model [name]  /task [goal]  /clear  /history  /help  /exit", CLR_GRAY);
     TermLine(tabIndex, L"  -------------------------------------------------", CLR_GRAY);
 
     ConfigManager::loadConfig();
-    std::string key = ConfigManager::getApiKey();
-    if (key.empty()) {
-        TermLine(tabIndex, L"  [!] No API key set. Use /key YOUR_GEMINI_KEY", CLR_WARN);
+    const std::string geminiKey = ConfigManager::getApiKey("gemini");
+    const std::string groqKey = ConfigManager::getApiKey("groq");
+    AIClient::setGeminiApiKey(geminiKey);
+    AIClient::setGroqApiKey(groqKey);
+
+    if (geminiKey.empty() && groqKey.empty()) {
+        TermLine(tabIndex, L"  [!] No cloud keys set. Use /key groq YOUR_KEY or /key gemini YOUR_KEY", CLR_WARN);
     } else {
-        AIClient::setApiKey(key);
-        TermLine(tabIndex, L"  [OK] API key loaded.", CLR_GREEN);
+        if (!groqKey.empty()) TermLine(tabIndex, L"  [OK] Groq key loaded.", CLR_GREEN);
+        if (!geminiKey.empty()) TermLine(tabIndex, L"  [OK] Gemini key loaded.", CLR_GREEN);
     }
+    TermLine(tabIndex, ToW("  [Keys File] " + ConfigManager::getWorkspaceConfigPath()), CLR_GRAY);
     TermLine(tabIndex, ToW("  [Policy] " + SafetyPolicy::modeLabel(SafetyPolicy::getMode())), CLR_INFO);
 }
 
@@ -608,8 +613,10 @@ void RunCommand(int tabIndex, const std::wstring& wInput) {
         return;
     }
     if (cmd == "/help") {
-        TermLine(tabIndex, L"  /key [KEY]   Set Gemini API key", CLR_AI);
-        TermLine(tabIndex, L"  /model [name] Select fixed Gemini model", CLR_INFO);
+        TermLine(tabIndex, L"  /key gemini [KEY]   Set Gemini API key", CLR_AI);
+        TermLine(tabIndex, L"  /key groq [KEY]     Set Groq API key", CLR_INFO);
+        TermLine(tabIndex, L"  /key show           Show key file path and key status", CLR_INFO);
+        TermLine(tabIndex, L"  /model [name]       Select fixed model (local/groq/gemini)", CLR_INFO);
         TermLine(tabIndex, L"  /policy [strict|balanced|off]  Set safety policy mode", CLR_INFO);
         TermLine(tabIndex, L"  /clear       Clear current tab", CLR_INFO);
         TermLine(tabIndex, L"  /history     Show tab command history", CLR_INFO);
@@ -649,11 +656,52 @@ void RunCommand(int tabIndex, const std::wstring& wInput) {
         PrintPrompt(tabIndex);
         return;
     }
-    if (cmd.rfind("/key ", 0) == 0) {
-        std::string key = Trim(cmd.substr(5));
-        ConfigManager::saveApiKey(key);
-        AIClient::setApiKey(key);
-        TermLine(tabIndex, L"  [OK] API key saved.", CLR_GREEN);
+    if (cmdLower == "/key" || cmdLower.rfind("/key ", 0) == 0) {
+        std::string arg = cmd.size() > 5 ? Trim(cmd.substr(5)) : "";
+        std::string argLower = LowerCopy(arg);
+
+        if (arg.empty() || argLower == "show") {
+            const std::string geminiKey = ConfigManager::getApiKey("gemini");
+            const std::string groqKey = ConfigManager::getApiKey("groq");
+            TermLine(tabIndex, ToW("  Keys file: " + ConfigManager::getWorkspaceConfigPath()), CLR_INFO);
+            TermLine(tabIndex, ToW(std::string("  groq_api_key: ") + (groqKey.empty() ? "not set" : "set")), CLR_INFO);
+            TermLine(tabIndex, ToW(std::string("  gemini_api_key: ") + (geminiKey.empty() ? "not set" : "set")), CLR_INFO);
+            TermLine(tabIndex, L"  Usage: /key groq YOUR_KEY", CLR_INFO);
+            TermLine(tabIndex, L"         /key gemini YOUR_KEY", CLR_INFO);
+            PrintPrompt(tabIndex);
+            return;
+        }
+
+        std::istringstream iss(arg);
+        std::string first;
+        iss >> first;
+        std::string firstLower = LowerCopy(first);
+
+        std::string provider = "gemini";
+        std::string key;
+
+        if (firstLower == "gemini" || firstLower == "groq") {
+            provider = firstLower;
+            std::getline(iss, key);
+            key = Trim(key);
+        } else {
+            key = arg;
+        }
+
+        if (key.empty()) {
+            TermLine(tabIndex, L"  Missing key value. Example: /key groq gsk_xxx", CLR_WARN);
+            PrintPrompt(tabIndex);
+            return;
+        }
+
+        ConfigManager::saveApiKey(provider, key);
+        if (provider == "groq") {
+            AIClient::setGroqApiKey(key);
+        } else {
+            AIClient::setGeminiApiKey(key);
+        }
+
+        TermLine(tabIndex, ToW("  [OK] " + provider + " key saved to workspace keys file."), CLR_GREEN);
         PrintPrompt(tabIndex);
         return;
     }

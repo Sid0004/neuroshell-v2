@@ -13,7 +13,7 @@ Traditional terminals are powerful but not beginner-friendly. Pure AI command wr
 NeuroShell provides:
 - Simple local intent translation for common commands
 - Local model fallback for high-volume requests
-- Natural language to command translation (Gemini API fallback)
+- Natural language to command translation (Groq + Gemini cloud fallback)
 - Deterministic built-in actions for reliability
 - Safety policy engine with risk scoring and blocking
 - Multi-step task planning and guided execution
@@ -48,6 +48,8 @@ Users can execute shell workflows faster with safety checks, while still retaini
 - Confirmation before execution
 - Model selection:
   - `local` (Ollama / localhost:11434)
+  - `groq-llama-3.1-8b-instant`
+  - `groq-llama-3.3-70b-versatile`
   - `gemini-2.5-flash`
   - `gemini-2.0-flash`
   - `gemini-1.5-flash`
@@ -79,7 +81,9 @@ Users can execute shell workflows faster with safety checks, while still retaini
 ## 4. Command Reference
 
 ### App Commands
-- `/key <GEMINI_API_KEY>`
+- `/key gemini <GEMINI_API_KEY>`
+- `/key groq <GROQ_API_KEY>`
+- `/key show`
 - `/model` or `/model <name|auto>`
 - `/policy` or `/policy <strict|balanced|off>`
 - `/task <goal>`
@@ -93,6 +97,21 @@ Users can execute shell workflows faster with safety checks, while still retaini
 - `/exit`
 
 Note: Slash is optional for app commands in many cases (example: `model`, `task build`).
+
+### API Key Setup (Clone-Friendly)
+
+After cloning, create `neuroshell.keys.json` in the project root (same folder as `README.md`) and paste keys:
+
+```json
+{
+  "groq_api_key": "YOUR_GROQ_KEY",
+  "gemini_api_key": "YOUR_GEMINI_KEY"
+}
+```
+
+- A template file is included: `neuroshell.keys.example.json`
+- `neuroshell.keys.json` is ignored by git, so secrets are never committed
+- You can also set keys inside app using `/key groq ...` and `/key gemini ...`
 
 ## 5. Architecture
 
@@ -144,6 +163,11 @@ cmake --build build --config Release
 ```powershell
 .\build\Release\neuroshell.exe
 ```
+
+Minimal setup for a new clone:
+1. Copy `neuroshell.keys.example.json` to `neuroshell.keys.json`
+2. Add at least one key (Groq recommended for high request volume)
+3. Build and run
 
 ## 8. Suggested Demo Script (for PPT/live demo)
 

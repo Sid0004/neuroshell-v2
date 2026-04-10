@@ -28,3 +28,4 @@ vendor/
 # Config file with API key (stored at ~/.neuroshell.json, not here, but just in case)
 *.neuroshell.json
 neuroshell_config.json
+neuroshell.keys.json
