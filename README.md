@@ -1,4 +1,25 @@
-# NeuroShell
+
+<!-- <img width="824" height="159" alt="image" src="https://github.com/user-attachments/assets/69609f23-c476-4c1c-a4b7-5f4d7b29e8f8" /> -->
+<!-- <img width="1411" height="248" alt="image" src="https://github.com/user-attachments/assets/988f8c7a-f5be-47ef-a4c6-e7117b9318d6" />
+# NeuroShell -->
+
+  
+    ███╗   ██╗ ███████╗ ██╗   ██╗ ██████╗   ██████╗  ███████╗ ██╗  ██╗ ███████╗ ██╗      ██╗     
+    ████╗  ██║ ██╔════╝ ██║   ██║ ██╔══██╗ ██╔═══██╗ ██╔════╝ ██║  ██║ ██╔════╝ ██║      ██║     
+    ██╔██╗ ██║ █████╗   ██║   ██║ ██████╔╝ ██║   ██║ ███████╗ ███████║ █████╗   ██║      ██║     
+    ██║╚██╗██║ ██╔══╝   ██║   ██║ ██╔══██╗ ██║   ██║ ╚════██║ ██╔══██║ ██╔══╝   ██║      ██║     
+    ██║ ╚████║ ███████╗ ╚██████╔╝ ██║  ██║ ╚██████╔╝ ███████║ ██║  ██║ ███████╗ ███████╗ ███████╗
+    ╚═╝  ╚═══╝ ╚══════╝  ╚═════╝  ╚═╝  ╚═╝  ╚═════╝  ╚══════╝ ╚═╝  ╚═╝ ╚══════╝ ╚══════╝ ╚══════╝
+       
+        
+
+**A Modern, GPU-Rendered Terminal with AI-Powered Command Translation**
+
+![License](https://img.shields.io/badge/license-MIT-blue.svg)
+![C++](https://img.shields.io/badge/C++-17-blue.svg)
+![Platform](https://img.shields.io/badge/platform-Windows-blue.svg)
+
+---
 
 NeuroShell is a Windows-native AI terminal that combines a real command shell with agent-style workflow features: deterministic actions, policy guardrails, task planning, step-wise execution, and tabbed session UX.
 
