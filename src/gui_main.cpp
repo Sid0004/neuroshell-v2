@@ -1102,6 +1102,12 @@ void CreateTerminalTab(const std::wstring& title, bool activate) {
     }
 }
 
+void ForceRelayout(HWND hwnd) {
+    RECT r = {};
+    GetClientRect(hwnd, &r);
+    SendMessage(hwnd, WM_SIZE, 0, MAKELPARAM(r.right - r.left, r.bottom - r.top));
+}
+
 // ---------------- Window proc ----------------
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -1193,11 +1199,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         CreateTerminalTab(L"Tab 1", true);
         SetWindowTextW(g_hHistory, L"Hide History");
 
-        // Force an initial layout pass and focus assignment on first launch.
-        RECT r = {};
-        GetClientRect(hwnd, &r);
-        SendMessage(hwnd, WM_SIZE, 0, MAKELPARAM(r.right - r.left, r.bottom - r.top));
-        PostMessage(hwnd, WM_SETFOCUS, 0, 0);
+        // Defer layout/focus until after window is shown to avoid zero-sized client calculations.
+        PostMessage(hwnd, WM_SHOWWINDOW, TRUE, 0);
         break;
     }
 
@@ -1227,6 +1230,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (LOWORD(wParam) == IDC_BTN_ADD_TAB) {
             int n = (int)g_tabs.size() + 1;
             CreateTerminalTab(L"Tab " + std::to_wstring(n), true);
+            ForceRelayout(hwnd);
+            PostMessage(hwnd, WM_SETFOCUS, 0, 0);
             return 0;
         }
         if (LOWORD(wParam) == IDC_BTN_HISTORY) {
@@ -1236,6 +1241,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             GetClientRect(hwnd, &r);
             SendMessage(hwnd, WM_SIZE, 0, MAKELPARAM(r.right - r.left, r.bottom - r.top));
             return 0;
+        }
+        break;
+    }
+
+    case WM_SHOWWINDOW: {
+        if (wParam) {
+            ForceRelayout(hwnd);
+            PostMessage(hwnd, WM_SETFOCUS, 0, 0);
         }
         break;
     }

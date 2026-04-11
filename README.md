@@ -21,16 +21,16 @@
 
 ---
 
-NeuroShell is a Windows-native AI terminal that combines a real command shell with agent-style workflow features: deterministic actions, policy guardrails, task planning, step-wise execution, and tabbed session UX.
+NeuroShell is a Windows-native AI terminal prototype that combines a normal command shell with guided workflow features: deterministic actions, policy guardrails, task planning, step-wise execution, and tabbed session UX.
 
-This project is designed to go beyond a basic "AI wrapper" by adding product-level control, safety, and repeatable execution.
+This project is an implementation attempt inspired by modern AI assistants, focused on making terminal use safer and easier to demonstrate in a college setting.
 
 ## 1. Project Summary
 
 ### Problem
 Traditional terminals are powerful but not beginner-friendly. Pure AI command wrappers are easier to use, but often unsafe, unpredictable, and hard to trust for real development workflows.
 
-### Solution
+### Approach
 NeuroShell provides:
 - Simple local intent translation for common commands
 - Local model fallback for high-volume requests
@@ -43,7 +43,7 @@ NeuroShell provides:
 ### Outcome
 Users can execute shell workflows faster with safety checks, while still retaining full command-line flexibility.
 
-## 2. Key Differentiators (Why this is not just an AI wrapper)
+## 2. Design Choices
 
 - Deterministic Intent Engine:
   Common intents like `build project`, `run tests`, and `run app` bypass AI and map to fixed commands.
@@ -209,10 +209,10 @@ Minimal setup for a new clone:
 ## 9. Report/PPT Ready Sections
 
 ### Title
-NeuroShell: A Policy-Aware AI Terminal with Deterministic Task Execution
+NeuroShell: A Policy-Aware AI Terminal Prototype for Windows
 
 ### Abstract (short)
-NeuroShell is a Windows-native intelligent terminal that integrates natural language command generation with deterministic execution paths, policy-based safety controls, and step-wise task automation. Unlike basic AI wrappers, NeuroShell introduces structured workflow execution, risk-aware command gating, and tabbed operational UX to improve reliability, trust, and practical usability.
+NeuroShell is a Windows-native terminal prototype that integrates natural language command assistance with deterministic execution paths, policy-based safety controls, and step-wise task handling. The goal is not to create a new foundation model, but to demonstrate how existing models can be combined with routing, safety checks, and a usable UI for more controlled terminal workflows.
 
 ### Problem Statement
 How can we improve terminal usability with AI without sacrificing safety, predictability, and workflow control?
@@ -223,16 +223,16 @@ How can we improve terminal usability with AI without sacrificing safety, predic
 - Provide deterministic execution for high-frequency dev tasks
 - Support multi-step workflows with status visibility
 
-### Novel Contributions
+### What We Implemented in This Prototype
 - Hybrid intent resolution (deterministic + AI)
 - Runtime policy modes for command risk handling
 - Task engine with run/auto/status/cancel lifecycle
 - Timestamped command telemetry in integrated history panel
 
 ### Results (qualitative)
-- Improved UX for beginners and fast operators
-- Better safety posture than plain AI translators
-- Better reproducibility via deterministic and task-based flows
+- Easier command flow for beginners during demos
+- Clearer safety behavior through confirmation and risk levels
+- More repeatable workflows for common development tasks
 
 ## 10. Limitations
 
@@ -259,16 +259,16 @@ How can we improve terminal usability with AI without sacrificing safety, predic
 ### Q1: "What AI or ML model are you using? Did you train it yourself?"
 
 **Answer:**
-We use a hybrid approach. For common commands, we use a **local simple AI intent layer** that maps phrases like “build the project” or “run tests” to fixed commands. When the request is outside those patterns, we fall back to Google's **Gemini API** (specifically gemini-2.5-flash, gemini-2.0-flash, and gemini-1.5-flash as fallback). We did **not** train a model from scratch.
+We use a hybrid approach. For common commands, we use a **local deterministic intent layer** that maps phrases like “build the project” or “run tests” to fixed commands. When the request is outside those patterns, we use cloud model APIs (Gemini, with additional model options configured in the app). We did **not** train a model from scratch.
 
-What **we built** is the entire system around it:
+What **we built** is the integration layer around those models:
 - The command pipeline and routing logic
 - The safety/policy engine (fully custom, rule-based, written in C++)
 - The task planning engine (deterministic templates, not AI)
 - The Win32 GUI with tabs and history panel
 - The HTTP layer (WinHTTP) for calling the API
 
-**Key point to make:** "We deliberately separated the AI module so that any model — Gemini, OpenAI, or a local model — can be swapped in. The intelligence of the *system* is in the safety, routing, and task layers we built, not just the LLM."
+**Key point to make:** "This is an engineering prototype focused on orchestration and safety. We are using existing models, and our contribution is how we route, control, and execute commands around them."
 
 ---
 
